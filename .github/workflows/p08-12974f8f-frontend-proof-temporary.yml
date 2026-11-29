@@ -1,0 +1,117 @@
+name: TEMP P08 frozen frontend machine proof
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - .github/workflows/p08-12974f8f-frontend-proof-temporary.yml
+permissions:
+  contents: read
+concurrency:
+  group: p08-12974f8f-frontend-proof
+  cancel-in-progress: false
+jobs:
+  frontend:
+    if: >-
+      github.repository == 'llhzx2018/core-free-runner-public' &&
+      github.actor == 'llhzx2018' &&
+      github.triggering_actor == 'llhzx2018' &&
+      github.event.pull_request.user.login == 'llhzx2018' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'test/p08-12974f8f-frontend-proof-20261129'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TARGET_REPO: llhzx2018/vf-adops
+      TARGET_VERSION: '0.1.18'
+      TARGET_SHA: 12974f8f56df257ce183d6c36c46aeb2c93da8aa
+      TARGET_TREE: f4a8f17b734ae367a2e53868dae1d297051fefa3
+      CI: 'true'
+    steps:
+      - name: Transient exact private checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.TARGET_REPO }}
+          ref: ${{ env.TARGET_SHA }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          path: target
+          fetch-depth: 1
+      - name: Exact source tree and frozen inputs
+        working-directory: target
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set +x
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$TARGET_TREE"
+          test "$(cat VERSION)" = "$TARGET_VERSION"
+          test -z "$(git status --porcelain)"
+          test ! -e .env
+          test ! -L package.json
+          test ! -L pnpm-lock.yaml
+          test "$(git hash-object package.json)" = 3e4261ab526fe7b6a3094d29ada592b3bf785d33
+          test "$(git hash-object pnpm-lock.yaml)" = da28973d7f6e5d866b5b6f74ca7c0303ff2aee55
+          test -z "$(git config --local --get-regexp 'http\..*\.extraheader' || true)"
+          echo P08_EXACT_SOURCE_TREE_LOCKS=PASS
+      - name: Existing exact Node toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Actual frozen frontend build and 119 test cases
+        shell: bash
+        working-directory: target
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          scope="$RUNNER_TEMP/p08-frontend-proof-$GITHUB_RUN_ID"
+          mkdir -m 700 "$scope"
+          export npm_config_cache="$scope/npm-cache"
+          export npm_config_fetch_retries=0
+          phase() {
+            local label="$1" seconds="$2"; shift 2
+            local log="$scope/$label.log"
+            if timeout "$seconds" "$@" >"$log" 2>&1; then echo "$label=PASS"; return; fi
+            if [[ "$label" == P08_PNPM_BOOTSTRAP || "$label" == P08_PNPM_FROZEN ]] &&
+              grep -Eiq 'could not resolve host|temporary failure in name resolution|EAI_AGAIN|ECONNRESET|ETIMEDOUT|connection timed out|connection reset by peer' "$log" &&
+              ! grep -Eiq '401|403|404|certificate|integrity|checksum|authentication|authorization|permission denied|security advisories|TLS' "$log"; then
+              echo "$label=TRANSIENT_RETRY_ONCE"
+              sleep 90
+              if timeout "$seconds" "$@" >"$log" 2>&1; then echo "$label=PASS"; return; fi
+            fi
+            echo "$label=FAIL"
+            exit 1
+          }
+          test "$(node --version)" = v24.22.3
+          phase P08_PNPM_BOOTSTRAP 240 npm install --prefix "$scope/tools" --ignore-scripts --no-fund --no-audit --save-exact pnpm@11.29.0
+          export PATH="$scope/tools/node_modules/.bin:$PATH"
+          test "$(pnpm --version)" = 11.29.0
+          phase P08_PNPM_FROZEN 600 pnpm install --frozen-lockfile --store-dir "$scope/store"
+          phase P08_TYPECHECK 180 pnpm run typecheck
+          phase P08_VITE_BUILD 180 pnpm run build
+          test -f public/build/manifest.json
+          phase P08_VITEST 240 pnpm run test:unit --reporter=junit --outputFile="$scope/vitest.xml"
+          python3 - "$scope/vitest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases=list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+          bad=sum(any(c.find(t) is not None for t in ("failure","error","skipped")) for c in cases)
+          print(f"P08_VITEST_CASES={len(cases)};FAILED_OR_SKIPPED={bad}")
+          if len(cases)!=119 or bad: raise SystemExit(1)
+          PY
+          test "$(git hash-object package.json)" = 3e4261ab526fe7b6a3094d29ada592b3bf785d33
+          test "$(git hash-object pnpm-lock.yaml)" = da28973d7f6e5d866b5b6f74ca7c0303ff2aee55
+          git diff --quiet HEAD --
+          echo P08_FROZEN_FRONTEND=PASS
+      - name: Always remove run-owned private inputs and outputs
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set +x
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          scope="$RUNNER_TEMP/p08-frontend-proof-$GITHUB_RUN_ID"
+          rm -rf -- target "$scope"
+          test ! -e target && test ! -e "$scope"
+          echo P08_PRIVATE_CHECKOUT_AND_OUTPUT_CLEANUP=PASS
