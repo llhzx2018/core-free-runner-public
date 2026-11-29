@@ -1,7 +1,7 @@
 name: TEMP P08 frozen frontend machine proof
 on:
   pull_request:
-    types: [opened]
+    types: [opened, synchronize]
     branches: [main]
     paths:
       - .github/workflows/p08-12974f8f-frontend-proof-temporary.yml
@@ -58,7 +58,7 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.22.3'
-      - name: Actual frozen frontend build and 119 test cases
+      - name: One bounded Vitest failure diagnosis
         shell: bash
         working-directory: target
         run: |
@@ -88,22 +88,44 @@ jobs:
           export PATH="$scope/tools/node_modules/.bin:$PATH"
           test "$(pnpm --version)" = 11.29.0
           phase P08_PNPM_FROZEN 600 pnpm install --frozen-lockfile --store-dir "$scope/store"
-          phase P08_TYPECHECK 180 pnpm run typecheck
-          phase P08_VITE_BUILD 180 pnpm run build
-          test -f public/build/manifest.json
-          phase P08_VITEST 240 pnpm run test:unit --reporter=junit --outputFile="$scope/vitest.xml"
-          python3 - "$scope/vitest.xml" <<'PY'
-          import sys
+          rc=0
+          timeout 240 pnpm run test:unit --reporter=junit --outputFile="$scope/vitest.xml" >"$scope/P08_VITEST.log" 2>&1 || rc=$?
+          python3 - "$scope/vitest.xml" "$scope/P08_VITEST.log" "$rc" <<'PY'
+          import sys,re,hashlib
+          from pathlib import Path
           import xml.etree.ElementTree as ET
-          cases=list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
-          bad=sum(any(c.find(t) is not None for t in ("failure","error","skipped")) for c in cases)
+          report,log,rc=Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3])
+          files=sorted(Path("tests/js").glob("*.test.ts"))
+          raw=log.read_text(errors="replace")
+          print(f"P08_VITEST_EXIT={rc}")
+          if not report.is_file():
+              codes=[(r"Cannot find (?:module|package)|Failed to resolve import","MODULE_RESOLUTION"),(r"Unknown option|CACError|unknown argument","CLI_OPTION"),(r"SyntaxError|Transform failed","TRANSFORM"),(r"No test files found","NO_TEST_FILES"),(r"ERR_PNPM","PNPM"),(r"AssertionError","ASSERTION")]
+              print("P08_VITEST_REPORT_MISSING="+next((code for pattern,code in codes if re.search(pattern,raw,re.I)),"OTHER"))
+              raise SystemExit(1)
+          root=ET.parse(report).getroot()
+          cases=list(root.iter("testcase"))
+          bad=0
+          for suite in root.iter("testsuite"):
+              for i,case in enumerate(suite.findall("testcase"),1):
+                  issue=next((case.find(tag) for tag in ("failure","error","skipped") if case.find(tag) is not None),None)
+                  if issue is None: continue
+                  bad+=1
+                  evidence=" ".join([suite.get("name",""),case.get("classname",""),issue.get("message",""),issue.text or ""])
+                  idx=next((j for j,f in enumerate(files,1) if f.name in evidence),0)
+                  line=0
+                  if idx:
+                      match=re.search(re.escape(files[idx-1].name)+r":(\d+)(?::\d+)?",evidence)
+                      if match: line=int(match.group(1))
+                  kind="ASSERTION" if "AssertionError" in evidence or "expected" in evidence.lower() else ("MODULE_RESOLUTION" if re.search(r"Cannot find (?:module|package)|Failed to resolve import",evidence,re.I) else issue.tag.upper())
+                  key=hashlib.sha256((case.get("classname","")+"|"+case.get("name","")).encode()).hexdigest()[:16]
+                  print(f"P08_VITEST_CASE_FAILURE:FILE_INDEX={idx};CASE_INDEX={i};LINE={line};KIND={kind};KEY={key}")
           print(f"P08_VITEST_CASES={len(cases)};FAILED_OR_SKIPPED={bad}")
-          if len(cases)!=119 or bad: raise SystemExit(1)
+          if rc or len(cases)!=119 or bad: raise SystemExit(1)
           PY
           test "$(git hash-object package.json)" = 3e4261ab526fe7b6a3094d29ada592b3bf785d33
           test "$(git hash-object pnpm-lock.yaml)" = da28973d7f6e5d866b5b6f74ca7c0303ff2aee55
           git diff --quiet HEAD --
-          echo P08_FROZEN_FRONTEND=PASS
+          echo P08_FROZEN_VITEST=PASS
       - name: Always remove run-owned private inputs and outputs
         if: always()
         shell: bash
