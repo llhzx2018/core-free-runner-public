@@ -47,6 +47,8 @@ def run_menu(script: Path, answers: bytes = b"0\n", timeout: float = 7.0, *,
     except BaseException:
         os.close(parent)
         os.close(slave)
+        raise
+    os.close(slave)
     output = bytearray()
     try:
         # Wait for the real menu prompt before answering. Early PTY input can
