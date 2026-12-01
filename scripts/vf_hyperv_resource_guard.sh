@@ -247,6 +247,18 @@ for u in "${units[@]}"; do
  systemctl show "$u" -p Id -p ActiveState -p MainPID -p Slice \
   -p MemoryHigh -p MemoryMax -p TasksMax -p KillMode -p OOMPolicy
 done
+for u in "${units[@]}"; do
+ [[ "$u" == "$p02" ]] && continue
+ if grep -Fxq "$u" "$backup/active.before"; then
+   need systemctl is-active --quiet "$u"
+   cg=$(systemctl show "$u" -p ControlGroup --value)
+   [[ "$cg" == /vftest.slice/"$u" ]] || { echo VF_RUNNER_PARENT_FAIL; exit 3; }
+   need test "$(cat "/sys/fs/cgroup$cg/memory.max")" = 12884901888
+   need test "$(cat "/sys/fs/cgroup$cg/pids.max")" = 768
+   need test "$(cat "/sys/fs/cgroup$cg/cpu.max")" = "800000 100000"
+   echo "VF_RUNNER_CGROUP_READBACK=PASS:$u"
+ fi
+done
 free -h
 echo VF_HOST_GUARD_APPLIED_P02_HELD
 echo "ROLLBACK: sudo bash $backup/guard.sh rollback"
