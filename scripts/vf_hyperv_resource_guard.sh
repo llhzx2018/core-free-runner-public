@@ -29,17 +29,22 @@ idle() {
  [[ -z "$tickets" ]]
 }
 rollback_idle() {
+ local tickets
  if systemctl is-active --quiet docker.service; then idle; return; fi
  # A failed daemon start during this transaction must not prevent restoration.
- ! pgrep -x dockerd >/dev/null && ! pgrep -x Runner.Worker >/dev/null &&
- [[ -d "$queue" && -z $(find "$queue" -maxdepth 1 -name '*.json' -print -quit) ]]
+ ! pgrep -x dockerd >/dev/null || return 1
+ ! pgrep -x Runner.Worker >/dev/null || return 1
+ [[ -d "$queue" ]] || return 1
+ tickets=$(find "$queue" -maxdepth 1 -name '*.json' -print -quit) || return 1
+ [[ -z "$tickets" ]]
 }
 need test -f /sys/fs/cgroup/cgroup.controllers
 need test -f "$lock"
 need test ! -L "$lock"
+need test "$(stat -c '%U %a %h' "$lock")" = "victor 600 1"
 exec 9<"$lock"
 need flock -n -x 9
-need idle
+if [[ ${1:-apply} == rollback ]]; then need rollback_idle; else need idle; fi
 for u in "${units[@]}"; do
  need test "$(systemctl show "$u" -p LoadState --value)" = loaded
  need test "$(systemctl show "$u" -p User --value)" = victor
@@ -49,19 +54,19 @@ done
 restore() {
  local u
  need rollback_idle
- for u in "${units[@]}"; do systemctl stop "$u"; done
- for u in "${units[@]}"; do rm -f -- "$(dropin "$u")"; done
- if systemctl is-active --quiet vftest.slice; then systemctl stop vftest.slice; fi
- rm -f -- "$slice"
+ for u in "${units[@]}"; do systemctl stop "$u" || return 1; done
+ for u in "${units[@]}"; do rm -f -- "$(dropin "$u")" || return 1; done
+ if systemctl is-active --quiet vftest.slice; then systemctl stop vftest.slice || return 1; fi
+ rm -f -- "$slice" || return 1
  if [[ -f "$backup/daemon.original" ]]; then
-   cp -a -- "$backup/daemon.original" "$daemon"
+   cp -a -- "$backup/daemon.original" "$daemon" || return 1
  else
-   rm -f -- "$daemon"
+   rm -f -- "$daemon" || return 1
  fi
- systemctl daemon-reload
- systemctl restart docker.service
+ systemctl daemon-reload || return 1
+ systemctl restart docker.service || return 1
  while IFS= read -r u; do
-   [[ -n "$u" && "$u" != "$p02" ]] && systemctl start "$u"
+   if [[ -n "$u" && "$u" != "$p02" ]]; then systemctl start "$u" || return 1; fi
  done < "$backup/active.before"
  echo VF_HOST_GUARD_ROLLBACK_COMPLETE
 }
