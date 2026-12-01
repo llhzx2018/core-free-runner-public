@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess
 import time
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -170,7 +171,16 @@ def run_trusted_phase(argv: list[str], *, cwd: Path, env: dict[str, str],
     output = bytearray()
     reason = None
     deadline = time.monotonic() + timeout
+    handlers = {}
+    def abort_phase(signum, _frame):
+        raise SystemExit(128 + signum)
     try:
+        # Preserve explicit caller handlers (P02 already has a signal bridge).
+        # Default TERM/HUP would otherwise kill the supervisor before cleanup.
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(sig) == signal.SIG_DFL:
+                    handlers[sig] = signal.signal(sig, abort_phase)
         assert proc.stdout is not None
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
@@ -207,6 +217,8 @@ def run_trusted_phase(argv: list[str], *, cwd: Path, env: dict[str, str],
         _stop_group(proc)
         raise
     finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
         if proc.stdout is not None:
             proc.stdout.close()
     report = _report(junit, known_names)
