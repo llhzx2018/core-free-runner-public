@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess
 import time
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,6 +94,36 @@ def _group_exists(pid: int) -> bool:
     return True
 
 
+def _pnpm_bootstrap_recursion(pgid: int) -> bool:
+    """Detect the observed repeated pnpm self-bootstrap inside our own group.
+
+    A pinned manager must not install successive temporary manager copies.
+    Do not signal or enumerate command lines outside the admitted group.
+    """
+    dirs = set()
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if os.getpgid(int(entry.name)) != pgid:
+                        continue
+                    root = Path(entry.path)
+                    if (root / "comm").read_text().strip() not in ("node", "nodejs"):
+                        continue
+                    cwd = os.readlink(root / "cwd")
+                    if re.search(r"/\.tools/pnpm/[^/]+_tmp_[0-9]+(?:/|$)", cwd):
+                        dirs.add(cwd)
+                        if len(dirs) >= 3:
+                            return True
+                except (OSError, ValueError):
+                    continue
+    except OSError:
+        return False
+    return False
+
+
 def _stop_group(proc: subprocess.Popen) -> None:
     # Only the process group created by our own start_new_session=True.
     try:
@@ -140,7 +171,16 @@ def run_trusted_phase(argv: list[str], *, cwd: Path, env: dict[str, str],
     output = bytearray()
     reason = None
     deadline = time.monotonic() + timeout
+    handlers = {}
+    def abort_phase(signum, _frame):
+        raise SystemExit(128 + signum)
     try:
+        # Preserve explicit caller handlers (P02 already has a signal bridge).
+        # Default TERM/HUP would otherwise kill the supervisor before cleanup.
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(sig) == signal.SIG_DFL:
+                    handlers[sig] = signal.signal(sig, abort_phase)
         assert proc.stdout is not None
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
@@ -149,7 +189,11 @@ def run_trusted_phase(argv: list[str], *, cwd: Path, env: dict[str, str],
                 if left <= 0:
                     reason = "PROCESS_TIMEOUT"
                     break
-                for key, _ in sel.select(left):
+                # Poll even on silent commands; the timeout is still absolute.
+                if _pnpm_bootstrap_recursion(proc.pid):
+                    reason = "PNPM_BOOTSTRAP_RECURSION"
+                    break
+                for key, _ in sel.select(min(left, 1.0)):
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
                         sel.unregister(key.fileobj)
@@ -173,6 +217,8 @@ def run_trusted_phase(argv: list[str], *, cwd: Path, env: dict[str, str],
         _stop_group(proc)
         raise
     finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
         if proc.stdout is not None:
             proc.stdout.close()
     report = _report(junit, known_names)

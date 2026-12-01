@@ -53,6 +53,26 @@ class SharedExecutionTests(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertEqual(r.reason, "PROCESS_TIMEOUT")
 
+    def test_recursive_bootstrap_is_nonretryable_and_stops_phase(self):
+        from unittest.mock import patch
+        with patch("shared_test_execution._pnpm_bootstrap_recursion", return_value=True):
+            r = self.run_phase("import time; time.sleep(30)", timeout=5)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.reason, "PNPM_BOOTSTRAP_RECURSION")
+
+    def test_bounded_child_group_is_stopped_on_timeout(self):
+        code = ("import subprocess,sys,time,pathlib; "
+                "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(20)']); "
+                "pathlib.Path('child.pid').write_text(str(p.pid)); "
+                "time.sleep(20)")
+        r = self.run_phase(code, timeout=2)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.reason, "PROCESS_TIMEOUT")
+        pid = int((self.root / "child.pid").read_text())
+        statfile = Path(f"/proc/{pid}/stat")
+        if statfile.exists():
+            self.assertIn(statfile.read_text().rsplit(")", 1)[1].split()[0], {"Z", "X"})
+
     def test_stale_or_symlink_report_denied(self):
         p = self.root / "report.xml"
         p.write_text("<testsuite/>")
