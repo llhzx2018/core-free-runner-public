@@ -211,7 +211,7 @@ need test "$(systemctl show "$mu" -p Result --value)" = oom-kill
 systemctl reset-failed "$mu"
 echo VF_BOUNDED_LOCAL_OOM=PASS
 # Two sleeping children only. Prove timed termination of the entire local unit.
-tu="vf-guard-timeout-$.service"
+tu="vf-guard-timeout-$$.service"
 if systemd-run --quiet --wait --pipe --unit="$tu" --slice=vftest.slice \
  -p TasksMax=16 -p MemoryMax=96M -p RuntimeMaxSec=3s -p TimeoutStopSec=3s \
  -p KillMode=control-group -p SendSIGKILL=yes \
