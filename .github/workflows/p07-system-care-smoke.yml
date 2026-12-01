@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   smoke:
+    if: github.head_ref != 'test/p07-m04-mysql-runtime-apply-rollback-20261201'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 Node24
@@ -331,3 +332,125 @@ jobs:
           grep -Fq 'journalctl --vacuum-time=14d' "$pkg/cleanup.sh"
           grep -Fq 'apt-get clean' "$pkg/cleanup.sh"
           grep -Fq '不会自动重启' "$pkg/updates.sh"
+
+  m04-isolated-live-mysql-apply-rollback:
+    # One-off bounded task proof; never touch the production host or CloudPanel.
+    if: github.event_name == 'pull_request' && github.head_ref == 'test/p07-m04-mysql-runtime-apply-rollback-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: M04 real isolated MySQL 8.4 runtime changes and exact rollback
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          test "$(git hash-object packages/p07-system-care/0.1.0-ux4/lib/resource_apply.py)" = 0eef659e7a7edc0395a1e680cdaf77521bb3aa59
+          test "$(git hash-object packages/p07-system-care/0.1.0-ux4/lib/resource_profile.py)" = 370e709c032f99c817916e1ba04ed440cceaa4d4
+          test "$(git hash-object packages/p07-system-care/0.1.0-ux4/lib/resource_calibrations.py)" = a0e5bf76d77d7e7ad979b61ac57a4c524f8a8ae1
+          command -v docker
+          image=mysql:8.4
+          if ! docker image inspect "$image" >/dev/null 2>&1; then
+            timeout 240 docker pull --quiet "$image" >/dev/null
+          fi
+          export P07_M04_NAME="p07-m04-proof-$GITHUB_RUN_ID"
+          export P07_M04_PASS
+          P07_M04_PASS="$(python3 -c 'import secrets;print(secrets.token_hex(24))')"
+          echo "::add-mask::$P07_M04_PASS"
+          cleanup() {
+            docker rm -f -v "$P07_M04_NAME" >/dev/null 2>&1 || true
+            unset P07_M04_PASS
+          }
+          trap cleanup EXIT
+          test -z "$(docker ps -aq --filter "name=^/$P07_M04_NAME$")"
+          docker run --pull=never --rm -d --name "$P07_M04_NAME" --label "vf-p07-m04=github-$GITHUB_RUN_ID" --network none \
+            --cpus 1 --memory 2048m --memory-swap 2048m --pids-limit 256 \
+            --tmpfs /var/lib/mysql:rw,nodev,nosuid,size=1024m \
+            --tmpfs /var/run/mysqld:rw,nodev,nosuid,size=16m \
+            --tmpfs /tmp:rw,nodev,nosuid,size=64m \
+            -e MYSQL_ROOT_PASSWORD="$P07_M04_PASS" "$image" >/dev/null
+          python3 -B - <<'PY'
+          import hashlib,importlib.util,os,subprocess,tempfile,time
+          from pathlib import Path
+          name=os.environ["P07_M04_NAME"]
+          secret=os.environ["P07_M04_PASS"]
+          inspect=subprocess.check_output([
+              "docker","inspect","--format",
+              "{{.HostConfig.NetworkMode}}|{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.PidsLimit}}|{{.HostConfig.Privileged}}",
+              name],text=True,timeout=15).strip().split("|")
+          assert inspect==["none",str(2048*1024*1024),str(2048*1024*1024),"1000000000","256","false"],inspect
+          cli=["docker","exec","--env","MYSQL_PWD="+secret,name,"mysql","--protocol=socket","-uroot","-N","-B"]
+          env=os.environ.copy()
+          for attempt in range(90):
+              p=subprocess.run(cli+["-e","SELECT 1"],env=env,capture_output=True,text=True,timeout=12)
+              if p.returncode==0 and p.stdout.strip()=="1": break
+              time.sleep(2)
+          else: raise AssertionError("MYSQL_84_ISOLATED_START_FAILED")
+          lib=Path("packages/p07-system-care/0.1.0-ux4/lib")
+          spec=importlib.util.spec_from_file_location("resource_apply",lib/"resource_apply.py")
+          assert spec and spec.loader
+          ra=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(ra)
+          rp=ra.rp
+          snapshot={
+              "cpu_count":1,"memory_mib":2048,"swap_mib":2048,"load1":0.5,
+              "php_pool_count":1,"php_worker_rss_mib_p75":140,"mysql_rss_mib":400,
+              "cloudpanel_present":True,"mysql_present":True,"mysql_flavor":"mysql",
+              "php_active_versions":["8.3"],"php_referenced_versions":["8.3"],
+              "php_referenced_pools":[{"version":"8.3","pool":"example.test",
+                  "file":"/etc/php/8.3/fpm/pool.d/example.test.conf"}],
+          }
+          # CloudPanel presence is a fixture only; no real CloudPanel PASS claimed.
+          with tempfile.TemporaryDirectory(prefix="p07-m04-owned-") as temp:
+              root=Path(temp)
+              mysql=root/"etc/mysql/mysql.conf.d/mysqld.cnf"
+              php=root/"etc/php/8.3/fpm/pool.d/example.test.conf"
+              mysql.parent.mkdir(parents=True)
+              php.parent.mkdir(parents=True)
+              mysql.write_text("[mysqld]\ninnodb_buffer_pool_size = 512M\nmax_connections = 512\n"
+                  "tmp_table_size = 128M\nmax_heap_table_size = 128M\n"
+                  "table_open_cache = 4000\n",encoding="utf-8")
+              php.write_text("[example.test]\npm = ondemand\npm.max_children = 250\n",encoding="utf-8")
+              original={mysql:mysql.read_bytes(),php:php.read_bytes()}
+              recommendation=rp.recommend(snapshot,"balanced")
+              plan=ra.build_plan(snapshot,recommendation,root=root)
+              assert plan["eligible"] and plan["calibration_state"]=="PRODUCTION_VERIFIED",plan["block_reasons"]
+              baseline=ra._mysql_runtime_state(cli,env)
+              assert baseline["version"].startswith("8.4."),baseline["version"]
+              assert "mariadb" not in baseline["version_comment"].lower()
+              ra._cap_plan_to_runtime(plan,baseline)
+              targets=ra._runtime_targets(plan)
+              reductions={key:targets[key] for key in ("max_connections","table_open_cache")
+                          if int(targets[key]) < int(baseline[key])}
+              assert len(reductions)==2,("UNEXPECTED_RUNTIME_BASELINE",baseline["max_connections"],baseline["table_open_cache"])
+              touched=False
+              config_state=None
+              try:
+                  config_state=ra.synthetic_apply(plan,root,root/"backup")
+                  assert mysql.read_bytes()!=original[mysql] and php.read_bytes()!=original[php]
+                  touched=True
+                  ra._set_mysql_globals(cli,env,reductions)
+                  after=ra._mysql_runtime_state(cli,env)
+                  assert all(int(after[k])==int(v) for k,v in reductions.items()),"MYSQL_RUNTIME_REDUCTION_MISMATCH"
+                  assert after["max_connections"] < baseline["max_connections"]
+                  print("P07_M04_REAL_MYSQL_84_RUNTIME_APPLY=PASS",flush=True)
+              finally:
+                  if touched:
+                      previous={key:int(baseline[key]) for key in reductions}
+                      ra._set_mysql_globals(cli,env,previous)
+                  if config_state is not None:
+                      ra.synthetic_rollback(config_state)
+              restored=ra._mysql_runtime_state(cli,env)
+              assert all(int(restored[k])==int(baseline[k]) for k in reductions),"MYSQL_RUNTIME_ROLLBACK_MISMATCH"
+              assert all(p.read_bytes()==b for p,b in original.items()),"CONFIG_BYTES_ROLLBACK_MISMATCH"
+              assert all(hashlib.sha256(p.read_bytes()).digest()==hashlib.sha256(b).digest()
+                         for p,b in original.items())
+              print("P07_M04_REAL_MYSQL_84_RUNTIME_AND_OWNED_FILE_ROLLBACK=PASS",flush=True)
+              print("P07_M04_CLOUDPANEL_LIVE_APPLY=NOT_PROVEN",flush=True)
+          PY
+          docker rm -f -v "$P07_M04_NAME" >/dev/null
+          test -z "$(docker ps -aq --filter "name=^/$P07_M04_NAME$")"
+          echo P07_M04_ISOLATED_CONTAINER_CLEANUP=PASS
