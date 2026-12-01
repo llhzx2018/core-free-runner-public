@@ -43,8 +43,23 @@ need test -f "$lock"
 need test ! -L "$lock"
 need test "$(stat -c '%U %a %h' "$lock")" = "victor 600 1"
 exec 9<"$lock"
-need flock -n -x 9
-if [[ ${1:-apply} == rollback ]]; then need rollback_idle; else need idle; fi
+if [[ ${1:-apply} == rollback ]]; then
+ need flock -n -x 9
+ need rollback_idle
+else
+ # Existing P01 may be finishing. Never hold the heavy lock while waiting
+ # for a live Worker, and never interrupt a current job to obtain it.
+ ready=0
+ for ((i=0;i<90;i++)); do
+   if idle && flock -n -x 9; then
+     if idle; then ready=1; break; fi
+     flock -u 9
+   fi
+   if ((i==0)); then echo VF_GUARD_WAITING_FOR_EXISTING_JOB_TO_DRAIN; fi
+   sleep 10
+ done
+ need test "$ready" = 1
+fi
 for u in "${units[@]}"; do
  need test "$(systemctl show "$u" -p LoadState --value)" = loaded
  need test "$(systemctl show "$u" -p User --value)" = victor
@@ -170,6 +185,8 @@ systemd-analyze verify "$slice" "${units[@]}"
 systemctl start vftest.slice
 systemctl restart docker.service
 need test "$(cat /sys/fs/cgroup/vftest.slice/memory.max)" = 17179869184
+need test "$(cat /sys/fs/cgroup/vftest.slice/memory.high)" = 15032385536
+need test "$(cat /sys/fs/cgroup/vftest.slice/memory.swap.max)" = 2147483648
 need test "$(cat /sys/fs/cgroup/vftest.slice/pids.max)" = 2048
 need test "$(cat /sys/fs/cgroup/vftest.slice/cpu.max)" = "900000 100000"
 echo VF_AGGREGATE_LIMITS=PASS
@@ -254,6 +271,8 @@ for u in "${units[@]}"; do
    cg=$(systemctl show "$u" -p ControlGroup --value)
    [[ "$cg" == /vftest.slice/"$u" ]] || { echo VF_RUNNER_PARENT_FAIL; exit 3; }
    need test "$(cat "/sys/fs/cgroup$cg/memory.max")" = 12884901888
+   need test "$(cat "/sys/fs/cgroup$cg/memory.high")" = 10737418240
+   need test "$(cat "/sys/fs/cgroup$cg/memory.swap.max")" = 1073741824
    need test "$(cat "/sys/fs/cgroup$cg/pids.max")" = 768
    need test "$(cat "/sys/fs/cgroup$cg/cpu.max")" = "800000 100000"
    echo "VF_RUNNER_CGROUP_READBACK=PASS:$u"
