@@ -21,8 +21,17 @@ dropin() { printf '/etc/systemd/system/%s.d/90-vf-resource-guard.conf' "$1"; }
 d() { docker --host unix:///var/run/docker.sock "$@"; }
 need() { if ! "$@"; then echo "REFUSED: $*"; exit 2; fi; }
 idle() {
- ! pgrep -x Runner.Worker >/dev/null &&
- [[ -z $(d ps -aq) ]] &&
+ local containers tickets
+ ! pgrep -x Runner.Worker >/dev/null || return 1
+ containers=$(d ps -aq) || return 1
+ [[ -z "$containers" && -d "$queue" ]] || return 1
+ tickets=$(find "$queue" -maxdepth 1 -name '*.json' -print -quit) || return 1
+ [[ -z "$tickets" ]]
+}
+rollback_idle() {
+ if systemctl is-active --quiet docker.service; then idle; return; fi
+ # A failed daemon start during this transaction must not prevent restoration.
+ ! pgrep -x dockerd >/dev/null && ! pgrep -x Runner.Worker >/dev/null &&
  [[ -d "$queue" && -z $(find "$queue" -maxdepth 1 -name '*.json' -print -quit) ]]
 }
 need test -f /sys/fs/cgroup/cgroup.controllers
@@ -39,9 +48,10 @@ done
 # active services. Refuse if an unrelated administrator edited them meanwhile.
 restore() {
  local u
- need idle
+ need rollback_idle
  for u in "${units[@]}"; do systemctl stop "$u"; done
  for u in "${units[@]}"; do rm -f -- "$(dropin "$u")"; done
+ if systemctl is-active --quiet vftest.slice; then systemctl stop vftest.slice; fi
  rm -f -- "$slice"
  if [[ -f "$backup/daemon.original" ]]; then
    cp -a -- "$backup/daemon.original" "$daemon"
@@ -72,7 +82,7 @@ need test "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -ge 10485760
 need test "$(awk '/^MemTotal:/{print $2}' /proc/meminfo)" -ge 19922944
 need test "$(nproc)" -ge 10
 for u in "${units[@]}"; do need test ! -e "$(dropin "$u")"; done
-need d image inspect mysql:8.4
+need d image inspect --format '{{.Id}}' mysql:8.4
 mkdir -m 0700 "$backup"
 cp -- "$0" "$backup/guard.sh"
 : > "$backup/active.before"
@@ -96,7 +106,6 @@ need dockerd --validate --config-file "$backup/daemon.next"
 need idle
 # All healthy services are idle; do not restart the failed P02 until its
 # old queue and fail-closed toolchain candidate are independently cleared.
-for u in "${units[@]}"; do systemctl stop "$u"; done
 changed=1
 probe=""
 cleanup_on_error() {
@@ -106,11 +115,15 @@ cleanup_on_error() {
  if (( rc != 0 && changed == 1 )); then
    echo VF_HOST_GUARD_APPLY_FAILED
    # Never roll back across a newly active job.
-   if idle; then restore || echo VF_ROLLBACK_INCOMPLETE; else echo VF_GUARDS_RETAINED_BUSY; fi
+   if rollback_idle; then restore || echo VF_ROLLBACK_INCOMPLETE; else echo VF_GUARDS_RETAINED_BUSY; fi
  fi
  exit "$rc"
 }
 trap cleanup_on_error EXIT
+for u in "${units[@]}"; do
+ need idle
+ systemctl stop "$u"
+done
 cat > "$slice" <<'UNIT'
 [Unit]
 Description=VF existing shared test resource boundary
@@ -192,6 +205,21 @@ fi
 need test "$(systemctl show "$mu" -p Result --value)" = oom-kill
 systemctl reset-failed "$mu"
 echo VF_BOUNDED_LOCAL_OOM=PASS
+# Two sleeping children only. Prove timed termination of the entire local unit.
+tu="vf-guard-timeout-$.service"
+if systemd-run --quiet --wait --pipe --unit="$tu" --slice=vftest.slice \
+ -p TasksMax=16 -p MemoryMax=96M -p RuntimeMaxSec=3s -p TimeoutStopSec=3s \
+ -p KillMode=control-group -p SendSIGKILL=yes \
+ /bin/bash -c 'sleep 30 & sleep 30 & wait'; then
+ echo VF_BOUNDED_TIMEOUT_NOT_ENFORCED; exit 3
+fi
+need test "$(systemctl show "$tu" -p Result --value)" = timeout
+tpath=$(systemctl show "$tu" -p ControlGroup --value)
+if [[ -n "$tpath" && -e "/sys/fs/cgroup$tpath/cgroup.events" ]]; then
+ need grep -qx 'populated 0' "/sys/fs/cgroup$tpath/cgroup.events"
+fi
+systemctl reset-failed "$tu"
+echo VF_BOUNDED_SUBPROCESS_CLEANUP=PASS
 # Verify the default Docker parent, without pulling or starting a database.
 probe=$(d run --pull=never --rm -d --network none --memory 96m --memory-swap 96m \
  --cpus 0.25 --pids-limit 32 --entrypoint /bin/sh mysql:8.4 -c 'sleep 30')
