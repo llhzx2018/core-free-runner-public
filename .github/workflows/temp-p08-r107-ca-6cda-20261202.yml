@@ -1,0 +1,128 @@
+name: TEMP P08 R107 CA-only exact candidate
+
+on:
+  push:
+    branches:
+      - tmp/p08-r107-ca-6cda-20261202
+
+permissions:
+  contents: read
+
+concurrency:
+  group: temp-p08-r107-ca-6cda-20261202
+  cancel-in-progress: false
+
+jobs:
+  r107-ca-only:
+    if: github.repository == 'llhzx2018/core-free-runner-public' && github.actor == 'llhzx2018' && github.ref == 'refs/heads/tmp/p08-r107-ca-6cda-20261202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout public carrier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Checkout exact private P08 candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/vf-adops
+          ref: 6cda18cb2b13203166aa9b54f69e8b9c0acc7556
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: p08
+
+      - name: Checkout exact trusted P08 control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/vf-adops
+          ref: ccfb0582e8965305ea2424beb864c402be5995a4
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: p08-control
+
+      - name: Verify immutable source and control identities
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C p08 rev-parse HEAD)" = "6cda18cb2b13203166aa9b54f69e8b9c0acc7556"
+          test "$(git -C p08 rev-parse HEAD^{tree})" = "553de003f3cd9d8a4102ee4d121c19808cf732a2"
+          test -z "$(git -C p08 status --porcelain --untracked-files=all)"
+          test "$(git -C p08-control rev-parse HEAD)" = "ccfb0582e8965305ea2424beb864c402be5995a4"
+          test "$(git -C p08-control hash-object .github/checks/p08_final_install_upgrade_acceptance.py)" = "53fc06f5724ac8c12b7ff879133244f4068a521e"
+          test "$(git -C p08-control hash-object .github/containers/p08-php85-runtime.Dockerfile)" = "0315d7e510d7cb05311b830fe2ab2d6c802ee396"
+          grep -Fq 'FINAL_SOURCE="6cda18cb2b13203166aa9b54f69e8b9c0acc7556"' p08-control/.github/checks/p08_final_install_upgrade_acceptance.py
+          grep -Fq 'FINAL_TREE="553de003f3cd9d8a4102ee4d121c19808cf732a2"' p08-control/.github/checks/p08_final_install_upgrade_acceptance.py
+          echo P08_R107_PUBLIC_SOURCE_IDENTITY=PASS
+
+      - name: Build exact disposable PHP 8.5 worker image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          image='vf-p08-php85-test:8.5.13-r1'
+          base='php:8.5.13-cli-bookworm'
+          for attempt in 1 2; do
+            if docker pull "$base"; then break; fi
+            test "$attempt" = 1 || exit 31
+            echo P08_R107_PUBLIC_BASE_PULL_RETRY=1
+            sleep 60
+          done
+          digest="$(docker image inspect "$base" --format '{{json .RepoDigests}}' | python3 -c 'import json,sys,re; d=json.load(sys.stdin); x=sorted(v.split("@",1)[1] for v in d if re.fullmatch(r"php@sha256:[0-9a-f]{64}",v)); print(x[0] if x else "")')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          runtime="$RUNNER_TEMP/p08-r107-runtime"
+          mkdir -m 700 "$runtime"
+          cp p08-control/.github/containers/p08-php85-runtime.Dockerfile "$runtime/Dockerfile"
+          docker build --pull=false             --label vf.p08.runtime.contract_blob=0315d7e510d7cb05311b830fe2ab2d6c802ee396             --label "vf.p08.runtime.base_digest=$digest"             --label "vf.p08.runtime.base_tag=$base"             --label vf.p08.runtime.kind=php85-test-r1             --tag "$image" --file "$runtime/Dockerfile" "$runtime"
+          labels="$(docker image inspect "$image" --format '{{json .Config.Labels}}')"
+          python3 - "$labels" "$digest" <<'PY'
+          import json,re,sys
+          labels=json.loads(sys.argv[1]); digest=sys.argv[2]
+          assert labels.get("vf.p08.runtime.contract_blob")=="0315d7e510d7cb05311b830fe2ab2d6c802ee396"
+          assert labels.get("vf.p08.runtime.base_digest")==digest
+          assert labels.get("vf.p08.runtime.base_tag")=="php:8.5.13-cli-bookworm"
+          assert labels.get("vf.p08.runtime.kind")=="php85-test-r1"
+          print("P08_R107_PUBLIC_RUNTIME_IMAGE=PASS")
+          PY
+
+      - name: Execute exact R107 CA-only probe
+        shell: bash
+        env:
+          P08_R107_CA_ONLY: "YES"
+          P08_FINAL_ACCEPTANCE: "NO"
+        run: |
+          set -Eeuo pipefail
+          out="$RUNNER_TEMP/p08-r107-ca-only.out"
+          set +e
+          python3 -I -B p08-control/.github/checks/p08_final_install_upgrade_acceptance.py             --ca-only             --root "$GITHUB_WORKSPACE/p08"             --full /dev/null             --php /usr/bin/false             --node /usr/bin/false             --pnpm /usr/bin/false >"$out" 2>&1
+          rc=$?
+          set -e
+          python3 - "$out" <<'PY'
+          from pathlib import Path
+          import hashlib,re,sys
+          raw=Path(sys.argv[1]).read_text(errors="replace")
+          allowed=re.compile(r"P08_(?:R107_WORKER_CONTAINER_CA=UID_(?:NONROOT|ROOT);CURL_[0-9]{1,4};VERIFY_[0-9]{1,4};TLS_(?:YES|NO)|R107_CONTAINER_RUNTIME=PHP_[0-9]{5};UID_(?:NONROOT|ROOT);EXT_(?:PASS|FAIL);CA_(?:READABLE|NO)|R107_CONTAINER_RUNTIME_DIAGNOSTIC=[A-Z_]+|R107_WORKER_CONTAINER_CA_OBSERVED=MARKER_ABSENT|R107_WORKER_CONTAINER_CA_OUTPUT_EXACT=(?:YES|NO)|R107_WORKER_CONTAINER_CA_OUTPUT_SHA256=[a-f0-9]{64}|FINAL_R107_WORKER_CONTAINER_CA=PASS|FINAL_ACCEPTANCE_BLOCKED=[A-Z0-9_]+|R107_CA_LIGHT=PASS)")
+          for line in raw.splitlines():
+              if allowed.fullmatch(line):
+                  print(line)
+          print("P08_R107_PUBLIC_PRIVATE_OUTPUT_SHA256="+hashlib.sha256(raw.encode()).hexdigest())
+          PY
+          test "$rc" -eq 0
+          grep -qx 'P08_FINAL_R107_WORKER_CONTAINER_CA=PASS' "$out"
+          grep -qx 'P08_R107_CA_LIGHT=PASS' "$out"
+          echo P08_R107_PUBLIC_HOSTED_MACHINE=PASS
+
+      - name: Cleanup private source and disposable runtime
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          ids="$(docker ps -aq --filter 'name=p08-r107-web-' 2>/dev/null)"
+          if [ -n "$ids" ]; then docker rm -f $ids >/dev/null 2>&1; fi
+          docker image rm -f vf-p08-php85-test:8.5.13-r1 >/dev/null 2>&1 || true
+          rm -rf -- p08 p08-control "$RUNNER_TEMP/p08-r107-runtime" "$RUNNER_TEMP/p08-r107-ca-only.out"
+          test ! -e p08
+          test ! -e p08-control
+          echo P08_R107_PUBLIC_CLEANUP=PASS
