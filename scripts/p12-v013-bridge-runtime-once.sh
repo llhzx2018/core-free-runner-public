@@ -130,14 +130,19 @@ run_hop() {
   set +e
   printf '%s\n%s\n' 'P12Bridge!2026' 'YES' | \
     env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
-    script -qfec "php '$work/source/scripts/p12-issued-upgrade-bridge.php' '$work/site'" "$log" >/dev/null
+    script -qfec "php '$work/source/scripts/p12-issued-upgrade-bridge.php' '$work/site'" "$log"
   rc=$?
+  echo "P12_V013_HELPER_PTY_RC=$rc"
   set -e
   if test "$rc" -ne 0; then
     grep -aoE 'REFUSED_OR_FAILED stage=[a-z0-9-]+' "$log" | tail -n 1 || echo P12_V013_HELPER_STAGE=UNKNOWN
     exit "$rc"
   fi
-  grep -aF "ATOMIC_COMMITTED $from -> $to" "$log" >/dev/null
+  if ! grep -aF "ATOMIC_COMMITTED $from -> $to" "$log" >/dev/null; then
+    grep -aoE 'REFUSED_OR_FAILED stage=[a-z0-9-]+|CANCELLED' "$log" | tail -n 2 || true
+    echo P12_V013_HELPER_TERMINAL_MARKER_MISSING
+    exit 1
+  fi
   VF_READ_TOKEN="$VF_READ_TOKEN" php "$work/verify.php" "$work/site" "$to" "$work/before.json"
 }
 
