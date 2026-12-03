@@ -19,8 +19,8 @@ PREFIX = "VFTEST_REQUEST_V1\n"
 MAX_BODY_BYTES = 3000
 TEST_IDS = {"git-integrity", "python-syntax"}
 PROJECT_REPOS = {
-    "P01": {"vf-startnew"},
-    "P02": {"vf-doc"},
+    "P11": {"vf-startnew"},
+    "P12": {"vf-doc"},
     "P07": {"vf-server-ops"},
     "P08": {"vf-adops"},
     "S01": {"vf-tools-theme", "vf-tools-ops", "vf-tools-m3u8"},
