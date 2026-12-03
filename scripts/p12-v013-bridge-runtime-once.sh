@@ -126,10 +126,17 @@ echo "P12_BRIDGE_STATE_PRESERVED_{$expected}=PASS\n";
 PHP
 
 run_hop() {
-  local from="$1" to="$2" log="$work/hop-$from-$to.log"
+  local from="$1" to="$2" log="$work/hop-$from-$to.log" rc=0
+  set +e
   printf '%s\n%s\n' 'P12Bridge!2026' 'YES' | \
     env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
     script -qfec "php '$work/source/scripts/p12-issued-upgrade-bridge.php' '$work/site'" "$log" >/dev/null
+  rc=$?
+  set -e
+  if test "$rc" -ne 0; then
+    grep -aoE 'REFUSED_OR_FAILED stage=[a-z0-9-]+' "$log" | tail -n 1 || echo P12_V013_HELPER_STAGE=UNKNOWN
+    exit "$rc"
+  fi
   grep -aF "ATOMIC_COMMITTED $from -> $to" "$log" >/dev/null
   VF_READ_TOKEN="$VF_READ_TOKEN" php "$work/verify.php" "$work/site" "$to" "$work/before.json"
 }
