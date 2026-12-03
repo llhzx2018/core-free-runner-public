@@ -126,7 +126,7 @@ echo "P12_BRIDGE_STATE_PRESERVED_{$expected}=PASS\n";
 PHP
 
 run_hop() {
-  local from="$1" to="$2" log="$work/hop-$from-$to.log" rc=0
+  local from="$1" to="$2" rc=0\n  local log="$work/hop-$from-$to.log"
   set +e
   printf '%s\n%s\n' 'P12Bridge!2026' 'YES' | \
     env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
