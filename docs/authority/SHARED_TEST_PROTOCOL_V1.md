@@ -3,7 +3,7 @@
 Applies to the registered Public #4471 / Private #42 Runner pair. This owns only the shared interface; no third Runner, controller or central state store.
 
 Request keys (all mandatory; unknown keys rejected): `schema`, `task_id`, `project`, `source`, `test_id`, `kind`, `privacy`, `profile`, `timeout_seconds`, `submitted_at`, `allow_public_ephemeral`.
-`schema`: `vf-shared-test-job/v1`; `source`: `{repo: llhzx2018/<repo>, sha: 40 lowercase hex, tree_sha: 40 lowercase hex or null}`. Projects: P01/P02/P07/P08/S01. Types: lint/unit/build/integration/install_restore. Profile: light/normal/heavy. Privacy: PUBLIC_SAFE/PRIVATE_SOURCE/PRIVATE_EVIDENCE.
+`schema`: `vf-shared-test-job/v1`; `source`: `{repo: llhzx2018/<repo>, sha: 40 lowercase hex, tree_sha: 40 lowercase hex or null}`. Projects for new requests: P11/P12/P07/P08/S01. P11 binds only vf-startnew; P12 binds only vf-doc. P01/P02 are independent legacy software and have no new Public execution binding in this protocol. Historical P01/P02 requests and receipts retain original bytes and repository/source identity; no automatic relabel or replay. Existing native physical lock keys and Runner labels are separate and unchanged. Types: lint/unit/build/integration/install_restore. Profile: light/normal/heavy. Privacy: PUBLIC_SAFE/PRIVATE_SOURCE/PRIVATE_EVIDENCE.
 
 Project's test command must come from **trusted executor configuration**, selected by the opaque `test_id`. **Never execute shell text from a request.** Verify checked-out Git HEAD SHA and optional Tree SHA before running; reject dirty workspaces and unknown files/fields.
 

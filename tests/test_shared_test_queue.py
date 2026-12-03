@@ -15,8 +15,8 @@ from shared_test_queue import DurableQueue, InvalidTask
 
 CAP={"PUBLIC_HOSTED":1,"PRIVATE":0,"HYPERV_PRIVATE":0}
 
-def job(task="task-000001",project="P01",stamp=1):
-    repo={"P01":"llhzx2018/vf-startnew","P02":"llhzx2018/vf-doc","P08":"llhzx2018/vf-adops"}[project]
+def job(task="task-000001",project="P11",stamp=1):
+    repo={"P11":"llhzx2018/vf-startnew","P12":"llhzx2018/vf-doc","P08":"llhzx2018/vf-adops"}[project]
     return {"schema":"vf-shared-test-job/v1","task_id":task,"project":project,
             "source":{"repo":repo,"sha":"a"*40,"tree_sha":None},
             "test_id":"git-integrity","kind":"unit","privacy":"PUBLIC_SAFE","profile":"light",
@@ -52,10 +52,25 @@ class QueueTest(unittest.TestCase):
         with self.assertRaises(InvalidTask): self.q.enqueue(j)
         j=job();j["source"]["repo"]="llhzx2018/unrelated"
         with self.assertRaisesRegex(InvalidTask,"REPO_PROJECT_MISMATCH"): self.q.enqueue(j)
-        other=job(task="task-000002",project="P02")
+        other=job(task="task-000002",project="P12")
         other["privacy"]="PRIVATE_EVIDENCE"
         self.assertEqual(self.q.enqueue(other)["lane"],"PRIVATE")
         self.assertEqual(self.q.claim(CAP,now=10)["state"],"DEFERRED_CAPACITY_OR_EMPTY")
+
+    def test_legacy_queued_record_is_not_reinterpreted(self):
+        import hashlib
+        old = job()
+        old["project"] = "P01"
+        original = json.dumps(old, sort_keys=True, separators=(",", ":"))
+        with self.q.tx() as db:
+            db.execute("INSERT INTO tasks(task_id,fingerprint,job_json,lane,submitted_at,state) VALUES(?,?,?,?,?,'QUEUED')",
+                       (old["task_id"], hashlib.sha256(original.encode()).hexdigest(), original, "PUBLIC_HOSTED", 1))
+        with self.assertRaisesRegex(InvalidTask, "INVALID_IDENTITY"):
+            self.q.claim(CAP, now=100)
+        with self.q.connect() as db:
+            self.assertEqual(db.execute("SELECT job_json,state FROM tasks").fetchone(), (original,"QUEUED"))
+        with self.assertRaises(InvalidTask):
+            self.q.enqueue(old)
 
     def test_fifo_capacity_and_cancel(self):
         self.q.enqueue(job(task="task-000001",stamp=2))

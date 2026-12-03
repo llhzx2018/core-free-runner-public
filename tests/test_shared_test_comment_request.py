@@ -11,7 +11,7 @@ from shared_test_comment_request import OWNER, CONTROL_PR, PREFIX, parse_owner_c
 def request():
     return {
         "schema": "vf-shared-test-job/v1", "task_id": "vf-p02-20261124-comment-01",
-        "project": "P02",
+        "project": "P12",
         "source": {"repo": "llhzx2018/vf-doc", "sha": "a" * 40, "tree_sha": "b" * 40},
         "test_id": "git-integrity", "kind": "unit", "privacy": "PUBLIC_SAFE",
         "profile": "light", "timeout_seconds": 90, "submitted_at": 1,
@@ -86,6 +86,17 @@ class TestOwnerCommentGateway(unittest.TestCase):
         j["source"]["tree_sha"] = None
         with self.assertRaisesRegex(InvalidTask, "EXACT_TREE_REQUIRED"):
             admit(event(j))
+
+    def test_legacy_or_wrong_new_project_denied(self):
+        for pid in ("P01", "P02", "P11"):
+            j = request()
+            j["project"] = pid
+            with self.subTest(project=pid), self.assertRaises(InvalidTask):
+                admit(event(j))
+        j = request()
+        j["project"] = "P11"
+        j["source"]["repo"] = "llhzx2018/vf-startnew"
+        self.assertEqual(admit(event(j))["project"], "P11")
 
     def test_shell_unknown_fields_and_unknown_test_refused(self):
         j = request()

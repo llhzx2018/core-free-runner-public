@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCHEMA = "vf-shared-test-job/v1"
-PROJECTS = {"P01", "P02", "P07", "P08", "S01"}
+PROJECTS = {"P11", "P12", "P07", "P08", "S01"}
 KINDS = {"lint", "unit", "build", "integration", "install_restore"}
 PRIVACY = {"PUBLIC_SAFE", "PRIVATE_SOURCE", "PRIVATE_EVIDENCE"}
 PROFILES = {"light", "normal", "heavy"}
