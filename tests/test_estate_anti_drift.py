@@ -102,6 +102,31 @@ class EstateAntiDriftTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     MODULE.private_runner_repository(current, registry, authority)
 
+    def test_public_runner_same_id_and_consistent_current_route(self):
+        for name in ("core-free-runner-public", "system-runner-public"):
+            registry, authority = _registry(), _authority()
+            row = next(r for r in registry["repositories"] if r["repository"] == "llhzx2018/core-free-runner-public")
+            row["repository"] = authority["public_runner"] = "llhzx2018/" + name
+            current = "## 7. Infrastructure Router\nPUBLIC = llhzx2018/" + name + "\n## 8. Other"
+            actual = MODULE.public_runner_repository(current, registry, authority)
+            self.assertEqual(actual, row["repository"])
+            self.assertEqual(MODULE.verify_registry(registry), [])
+            self.assertEqual(MODULE.verify_infra_authority(authority), [])
+            meta = {"id":1334918847,"full_name":actual,"private":False,"default_branch":"main"}
+            MODULE.verify_public_runner_identity(actual, meta)
+            for patch in ({"id":1},{"private":True},{"full_name":"llhzx2018/other"},{"default_branch":"dev"}):
+                with self.assertRaises(ValueError):
+                    MODULE.verify_public_runner_identity(actual,{**meta,**patch})
+            other = "system-runner-public" if name == "core-free-runner-public" else "core-free-runner-public"
+            with self.assertRaises(ValueError):
+                MODULE.public_runner_repository(current.replace(name,other),registry,authority)
+            with self.assertRaises(ValueError):
+                MODULE.public_runner_repository(current,registry,{**authority,"public_runner":"llhzx2018/"+other})
+            registry["repositories"].append({**row,"repository":"llhzx2018/"+other})
+            self.assertIn("PUBLIC_RUNNER_CANONICAL_ROUTE", MODULE.verify_registry(registry))
+            with self.assertRaises(ValueError):
+                MODULE.public_runner_repository(current,registry,authority)
+
     def test_current_authority_invariants_pass(self):
         self.assertEqual(MODULE.verify_registry(_registry()), [])
         self.assertEqual(MODULE.verify_infra_authority(_authority()), [])

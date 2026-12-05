@@ -30,9 +30,29 @@ DYNAMIC_REPOSITORY_KEYS = {
 
 REQUIRED_CURRENT_INFRASTRUCTURE = {
     "llhzx2018/core-updates",
-    "llhzx2018/core-free-runner-public",
     "llhzx2018/gov-doc",
 }
+
+
+PUBLIC_RUNNER_REPOSITORIES = {"llhzx2018/core-free-runner-public", "llhzx2018/system-runner-public"}
+PUBLIC_RUNNER_REPOSITORY_ID = 1334918847
+
+
+def public_runner_repository(current: str, registry: dict, authority: dict) -> str:
+    section = current.split("## 7. Infrastructure Router", 1)[1].split("## 8.", 1)[0]
+    names = re.findall(r"(?m)^PUBLIC\s*=\s*(llhzx2018/[a-z0-9-]+)\s*$", section)
+    rows = [r for r in registry["repositories"] if r.get("repository") in PUBLIC_RUNNER_REPOSITORIES]
+    if len(names) != 1 or names[0] not in PUBLIC_RUNNER_REPOSITORIES or len(rows) != 1:
+        raise ValueError("PUBLIC_RUNNER_CANONICAL_ROUTE")
+    row = rows[0]
+    if row["repository"] != names[0] or authority.get("public_runner") != names[0] or row.get("lifecycle") != "ACTIVE" or row.get("route_status") != "CURRENT_ROUTE":
+        raise ValueError("PUBLIC_RUNNER_ROUTE_DRIFT")
+    return names[0]
+
+
+def verify_public_runner_identity(expected: str, repo: dict) -> None:
+    if expected not in PUBLIC_RUNNER_REPOSITORIES or repo.get("full_name") != expected or repo.get("id") != PUBLIC_RUNNER_REPOSITORY_ID or repo.get("private") is not False or repo.get("default_branch") != "main":
+        raise ValueError("PUBLIC_RUNNER_PUBLIC_IDENTITY")
 
 
 AGENT_REPOSITORIES = {"llhzx2018/core-agent", "llhzx2018/system-agent"}
@@ -106,7 +126,10 @@ def read_agent_route(token: str, *, verify_private_route: bool = False) -> tuple
     current = file("CURRENT.md")
     registry = json.loads(file(REGISTRY_PATH))
     if verify_private_route:
-        private = private_runner_repository(current, registry, json.loads(file(INFRA_AUTHORITY_PATH)))
+        infra = json.loads(file(INFRA_AUTHORITY_PATH))
+        public = public_runner_repository(current, registry, infra)
+        verify_public_runner_identity(public, get("/repos/" + public))
+        private = private_runner_repository(current, registry, infra)
         verify_private_runner_identity(private, get("/repos/" + private))
         private_source = get("/repos/" + private + "/git/ref/heads/main")["object"]["sha"]
         if not re.fullmatch(r"[a-f0-9]{40}", private_source):
@@ -185,6 +208,14 @@ def verify_registry(registry: dict) -> list[str]:
         if item.get("lifecycle") != "ACTIVE" or item.get("route_status") != "CURRENT_ROUTE":
             failures.append(_failure("REQUIRED_INFRA_NOT_CURRENT", repository))
 
+    public_names = PUBLIC_RUNNER_REPOSITORIES.intersection(by_repo)
+    if len(public_names) != 1:
+        failures.append("PUBLIC_RUNNER_CANONICAL_ROUTE")
+    for repository in public_names:
+        item = by_repo[repository]
+        if item.get("lifecycle") != "ACTIVE" or item.get("route_status") != "CURRENT_ROUTE":
+            failures.append(_failure("REQUIRED_INFRA_NOT_CURRENT", repository))
+
     for repository in sorted(REQUIRED_CURRENT_INFRASTRUCTURE):
         item = by_repo.get(repository)
         if item is None:
@@ -214,7 +245,7 @@ def verify_infra_authority(authority: dict) -> list[str]:
         failures.append(_failure("INFRA_AUTHORITY_SCHEMA", str(authority.get("schema"))))
     if authority.get("status") != "CURRENT":
         failures.append(_failure("INFRA_AUTHORITY_STATUS", str(authority.get("status"))))
-    if authority.get("public_runner") != "llhzx2018/core-free-runner-public":
+    if authority.get("public_runner") not in PUBLIC_RUNNER_REPOSITORIES:
         failures.append("PUBLIC_RUNNER_ROUTE_DRIFT")
     if authority.get("private_runner") not in PRIVATE_RUNNER_REPOSITORIES:
         failures.append("PRIVATE_RUNNER_ROUTE_DRIFT")
@@ -305,6 +336,7 @@ def verify_live(token: str) -> list[str]:
         actual, source = read_agent_route(token, verify_private_route=True)
     except Exception as exc:
         return [_failure("LIVE_CANONICAL_ROUTE_READ", type(exc).__name__)]
+    print("PUBLIC_RUNNER_CANONICAL_PUBLIC_IDENTITY=PASS")
     print("PRIVATE_RUNNER_CANONICAL_PRIVATE_IDENTITY_AND_CURRENT_READ=PASS")
     print("AGENT_CANONICAL_PRIVATE_IDENTITY=PASS")
     print("AGENT_CURRENT_SOURCE_SHA=" + source)

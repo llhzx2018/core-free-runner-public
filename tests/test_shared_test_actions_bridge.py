@@ -11,7 +11,7 @@ class Fake:
         self.actor="llhzx2018";self.blob="b"*40;self.posts=[];self.runs=[]
     def __call__(self,method,path,payload=None):
         if path=="/user":return {"login":self.actor}
-        if path=="/repos/llhzx2018/core-free-runner-public":return {"default_branch":"main","private":False}
+        if path=="/repos/llhzx2018/core-free-runner-public":return {"id":1334918847,"full_name":"llhzx2018/core-free-runner-public","default_branch":"main","private":False}
         if "/contents/" in path:return {"sha":self.blob}
         if method=="POST":self.posts.append((path,payload));return {}
         if path.endswith("/runs?event=workflow_dispatch&per_page=100"):return {"workflow_runs":self.runs}
@@ -41,6 +41,30 @@ def lease(privacy="PUBLIC_SAFE",profile="light"):
 class BridgeTest(unittest.TestCase):
     def setUp(self):
         self.api=Fake();self.bridge=GithubActionsBridge(self.api,expected_workflow_blob="b"*40)
+    def test_same_public_id_rename_and_fail_closed(self):
+        base = self.api
+        class Renamed:
+            def __init__(self, patch=None, old_error="UNTRUSTED_GITHUB_REDIRECT"):
+                self.patch = patch or {}
+                self.old_error = old_error
+            def __call__(self, method, path, payload=None):
+                if path == "/repos/llhzx2018/core-free-runner-public":
+                    raise InvalidTask(self.old_error)
+                if path == "/repos/llhzx2018/system-runner-public":
+                    return dict({"id":1334918847,"full_name":"llhzx2018/system-runner-public",
+                                 "default_branch":"main","private":False}, **self.patch)
+                return base(method, path, payload)
+        bridge = GithubActionsBridge(Renamed(), expected_workflow_blob="b"*40)
+        bridge.dispatch(lease())
+        self.assertTrue(base.posts[-1][0].startswith("/repos/llhzx2018/system-runner-public/"))
+        base.posts.clear()
+        for patch in ({"id":1}, {"private":True}, {"full_name":"llhzx2018/other"}, {"default_branch":"dev"}):
+            with self.assertRaisesRegex(InvalidTask,"INVALID_PUBLIC_REPOSITORY"):
+                GithubActionsBridge(Renamed(patch),expected_workflow_blob="b"*40).dispatch(lease())
+        with self.assertRaisesRegex(InvalidTask,"GITHUB_API_HTTP_403"):
+            GithubActionsBridge(Renamed(old_error="GITHUB_API_HTTP_403"),expected_workflow_blob="b"*40).dispatch(lease())
+        self.assertEqual(base.posts, [])
+
     def test_dispatch_and_no_fake_run(self):
         r=self.bridge.dispatch(lease())
         self.assertEqual(r["state"],"DISPATCH_ACCEPTED")
