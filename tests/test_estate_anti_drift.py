@@ -74,6 +74,34 @@ class EstateAntiDriftTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.agent_repository(current, value)
 
+    def test_private_runner_canonical_old_and_new_routes_and_identity(self):
+        for name in ("core-free-runner-private", "system-runner-private"):
+            with self.subTest(name=name):
+                registry, authority = _registry(), _authority()
+                row = next(r for r in registry["repositories"] if r["repository"] == "llhzx2018/core-free-runner-private")
+                row["repository"] = authority["private_runner"] = "llhzx2018/" + name
+                current = "## 7. Infrastructure Router\nPRIVATE = llhzx2018/" + name + "\n## 8. Other"
+                actual = MODULE.private_runner_repository(current, registry, authority)
+                self.assertEqual(actual, row["repository"])
+                self.assertEqual(MODULE.verify_registry(registry), [])
+                self.assertEqual(MODULE.verify_infra_authority(authority), [])
+                metadata = {"full_name": actual, "id": 1334919371, "private": True, "default_branch": "main"}
+                MODULE.verify_private_runner_identity(actual, metadata)
+                for patch in ({"id": 1}, {"private": False}, {"full_name": "llhzx2018/unrelated"}, {"default_branch": "dev"}):
+                    with self.assertRaises(ValueError):
+                        MODULE.verify_private_runner_identity(actual, {**metadata, **patch})
+                other = "system-runner-private" if name == "core-free-runner-private" else "core-free-runner-private"
+                with self.assertRaises(ValueError):
+                    MODULE.private_runner_repository(current.replace(name, other), registry, authority)
+                with self.assertRaises(ValueError):
+                    MODULE.private_runner_repository(current, registry, {**authority, "private_runner": "llhzx2018/" + other})
+                with self.assertRaises(ValueError):
+                    MODULE.private_runner_repository(current.replace(name, "unapproved"), registry, authority)
+                registry["repositories"].append({**row, "repository": "llhzx2018/" + other})
+                self.assertIn("PRIVATE_RUNNER_CANONICAL_ROUTE", MODULE.verify_registry(registry))
+                with self.assertRaises(ValueError):
+                    MODULE.private_runner_repository(current, registry, authority)
+
     def test_current_authority_invariants_pass(self):
         self.assertEqual(MODULE.verify_registry(_registry()), [])
         self.assertEqual(MODULE.verify_infra_authority(_authority()), [])
