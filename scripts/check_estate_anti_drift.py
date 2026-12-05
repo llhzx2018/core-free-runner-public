@@ -29,12 +29,67 @@ DYNAMIC_REPOSITORY_KEYS = {
 }
 
 REQUIRED_CURRENT_INFRASTRUCTURE = {
-    "llhzx2018/core-agent",
     "llhzx2018/core-updates",
     "llhzx2018/core-free-runner-public",
     "llhzx2018/core-free-runner-private",
     "llhzx2018/gov-doc",
 }
+
+
+AGENT_REPOSITORIES = {"llhzx2018/core-agent", "llhzx2018/system-agent"}
+AGENT_REPOSITORY_ID = 1336580357
+
+
+def agent_repository(current: str, registry: dict) -> str:
+    """Existing Current route and estate registry must agree on one Agent."""
+    section = current.split("## 7. Infrastructure Router", 1)[1].split("## 8.", 1)[0]
+    names = re.findall(r"(?m)^AGENT\s*=\s*(llhzx2018/[a-z0-9-]+)\s*$", section)
+    rows = [r for r in registry["repositories"] if r.get("repository") in AGENT_REPOSITORIES]
+    if len(names) != 1 or names[0] not in AGENT_REPOSITORIES or len(rows) != 1:
+        raise ValueError("AGENT_CANONICAL_ROUTE")
+    r = rows[0]
+    if r["repository"] != names[0] or r.get("lifecycle") != "ACTIVE" or r.get("route_status") != "CURRENT_ROUTE":
+        raise ValueError("AGENT_REGISTRY_DRIFT")
+    return names[0]
+
+
+def verify_agent_identity(expected: str, repo: dict) -> None:
+    if expected not in AGENT_REPOSITORIES or repo.get("full_name") != expected or repo.get("id") != AGENT_REPOSITORY_ID or repo.get("private") is not True or repo.get("default_branch") != "main":
+        raise ValueError("AGENT_PRIVATE_IDENTITY")
+
+
+def read_agent_route(token: str) -> tuple[str, str]:
+    # Do not follow redirects or expose private authority contents.
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(NoRedirect())
+    def get(path):
+        if not path.startswith("/repos/llhzx2018/"):
+            raise ValueError("AGENT_UNTRUSTED_PATH")
+        req = urllib.request.Request("https://api.github.com" + path, headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "vf-agent-canonical-read",
+        })
+        with opener.open(req, timeout=20) as response:
+            return json.loads(response.read())
+    gov = "/repos/" + GOVERNANCE_REPOSITORY
+    ref = get(gov + "/git/ref/heads/main")["object"]["sha"]
+    if not re.fullmatch(r"[a-f0-9]{40}", ref):
+        raise ValueError("GOV_SOURCE_IDENTITY")
+    def file(path):
+        result = get(gov + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
+        if result["encoding"] != "base64":
+            raise ValueError("GOV_FILE_ENCODING")
+        return base64.b64decode(result["content"]).decode("utf-8")
+    actual = agent_repository(file("CURRENT.md"), json.loads(file(REGISTRY_PATH)))
+    verify_agent_identity(actual, get("/repos/" + actual))
+    source = get("/repos/" + actual + "/git/ref/heads/main")["object"]["sha"]
+    if not re.fullmatch(r"[a-f0-9]{40}", source) or get(gov + "/git/ref/heads/main")["object"]["sha"] != ref:
+        raise ValueError("AGENT_SOURCE_OR_GOV_DRIFT")
+    return actual, source
 
 
 def _failure(code: str, detail: str = "") -> str:
@@ -83,6 +138,14 @@ def verify_registry(registry: dict) -> list[str]:
                 failures.append(_failure("EXTERNAL_FORK_ROUTE", repository))
             if not item.get("upstream"):
                 failures.append(_failure("EXTERNAL_FORK_UPSTREAM_MISSING", repository))
+
+    agent_names = AGENT_REPOSITORIES.intersection(by_repo)
+    if len(agent_names) != 1:
+        failures.append("AGENT_CANONICAL_ROUTE")
+    for repository in agent_names:
+        item = by_repo[repository]
+        if item.get("lifecycle") != "ACTIVE" or item.get("route_status") != "CURRENT_ROUTE":
+            failures.append(_failure("REQUIRED_INFRA_NOT_CURRENT", repository))
 
     for repository in sorted(REQUIRED_CURRENT_INFRASTRUCTURE):
         item = by_repo.get(repository)
@@ -204,7 +267,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify current VF Git Estate governance invariants.")
     parser.add_argument("--live", action="store_true", help="Read CURRENT gov-doc authority through registered private-read capability.")
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--resolve-agent", action="store_true", help="Resolve exact current Agent repository and main for existing verification workflow")
     args = parser.parse_args(argv)
+
+    if args.resolve_agent:
+        token = os.environ.get("VF_PRIVATE_READ_TOKEN", "")
+        if not token:
+            print("AGENT_READ_CAPABILITY_MISSING", file=sys.stderr)
+            return 78
+        try:
+            actual, source = read_agent_route(token)
+        except Exception as exc:
+            print("AGENT_ROUTE_READ_FAILED:" + type(exc).__name__, file=sys.stderr)
+            return 1
+        print(actual + " " + source)
+        return 0
 
     failures = verify_local_workflows(Path(args.root))
     if args.live:

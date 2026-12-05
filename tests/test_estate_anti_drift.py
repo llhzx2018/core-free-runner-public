@@ -51,6 +51,29 @@ class EstateAntiDriftTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         self.assertEqual(MODULE.verify_local_workflows(root), [])
 
+    def test_agent_canonical_old_and_new_names_and_private_identity(self):
+        for name in ("core-agent", "system-agent"):
+            value = _registry()
+            row = next(r for r in value["repositories"] if r["repository"] == "llhzx2018/core-agent")
+            row["repository"] = "llhzx2018/" + name
+            current = "## 7. Infrastructure Router\nAGENT = llhzx2018/" + name + "\n## 8. Other"
+            actual = MODULE.agent_repository(current, value)
+            self.assertEqual(actual, row["repository"])
+            self.assertEqual(MODULE.verify_registry(value), [])
+            repo = {"full_name": actual, "id": 1336580357, "private": True, "default_branch": "main"}
+            MODULE.verify_agent_identity(actual, repo)
+            for patch in ({"id": 1}, {"private": False}, {"full_name": "llhzx2018/other"}, {"default_branch": "develop"}):
+                with self.assertRaises(ValueError):
+                    MODULE.verify_agent_identity(actual, {**repo, **patch})
+            with self.assertRaises(ValueError):
+                MODULE.agent_repository(current.replace(name, "other"), value)
+            with self.assertRaises(ValueError):
+                MODULE.agent_repository(current.replace(name, "system-agent" if name == "core-agent" else "core-agent"), value)
+            value["repositories"].append({**row, "repository": "llhzx2018/" + ("system-agent" if name == "core-agent" else "core-agent")})
+            self.assertIn("AGENT_CANONICAL_ROUTE", MODULE.verify_registry(value))
+            with self.assertRaises(ValueError):
+                MODULE.agent_repository(current, value)
+
     def test_current_authority_invariants_pass(self):
         self.assertEqual(MODULE.verify_registry(_registry()), [])
         self.assertEqual(MODULE.verify_infra_authority(_authority()), [])
