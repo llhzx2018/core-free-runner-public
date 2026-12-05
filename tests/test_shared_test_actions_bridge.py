@@ -107,6 +107,28 @@ class BridgeTest(unittest.TestCase):
         b=GithubActionsBridge(NoRunner(),expected_workflow_blob="b"*40)
         self.assertFalse(b.inspect_bound_run(123,lease()["job"])["machine_pass"])
 
+    def test_p07_requires_same_id_step_for_verified_receipt(self):
+        request = lease()["job"]
+        request["project"] = "P07"
+        request["source"]["repo"] = "llhzx2018/app-server-ops"
+        self.assertFalse(self.bridge.inspect_bound_run(123, request)["machine_pass"])
+        base = self.api
+        class WithIdentity:
+            def __init__(self, status):
+                self.status = status
+            def __call__(self, method, path, payload=None):
+                result = base(method, path, payload)
+                if path.endswith("/jobs?per_page=100"):
+                    result["jobs"][0]["steps"].append({
+                        "name": "Verify same-ID P07 private repository before checkout",
+                        "conclusion": self.status,
+                    })
+                return result
+        for status in ("success", "failure", "skipped"):
+            with self.subTest(status=status):
+                bridge = GithubActionsBridge(WithIdentity(status), expected_workflow_blob="b"*40)
+                self.assertEqual(bridge.inspect_bound_run(123, request)["machine_pass"], status=="success")
+
     def test_wrong_task_sha_or_actor_never_correlates(self):
         mismatch=lease()
         mismatch["job"]["source"]["sha"]="c"*40

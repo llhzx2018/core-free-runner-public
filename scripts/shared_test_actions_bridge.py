@@ -18,7 +18,7 @@ REPO = "llhzx2018/core-free-runner-public"
 WORKFLOW = "shared-test-on-demand.yml"
 # Exact reviewed Draft workflow Git blob; will only dispatch when this blob
 # is independently observed on default main after separate Owner approval.
-REVIEWED_WORKFLOW_BLOB = "68999954e133636b79df95cebfa8135faa417eb9"
+REVIEWED_WORKFLOW_BLOB = "95b4cb2b92dc71ccd50a4f51b255ba5de6957967"
 OWNER = "llhzx2018"
 TEST_IDS = {"git-integrity", "python-syntax"}
 
@@ -176,6 +176,8 @@ class GithubActionsBridge:
             "Verify exact SHA and run public-safe check",
             "Remove temporary private checkout",
         )
+        if job["project"]=="P07":
+            required += ("Verify same-ID P07 private repository before checkout",)
         exact_steps_ok=all(step_status.get(name)=="success" for name in required)
         runner_id=one.get("runner_id")
         verified_pass=(run_terminal
