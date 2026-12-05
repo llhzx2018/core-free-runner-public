@@ -43,14 +43,14 @@ class TestOwnerCommentGateway(unittest.TestCase):
         self.assertNotIn("command", got)
 
     def test_p07_rename_identity(self):
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock
         from urllib.error import HTTPError
         for repo in ("vf-server-ops", "app-server-ops"):
             job = request()
             job["project"] = "P07"
             job["source"]["repo"] = "llhzx2018/" + repo
             self.assertEqual(admit(event(job))["repo"], repo)
-            opener = Mock()
+            opener = MagicMock()
             response = opener.open.return_value.__enter__.return_value
             response.status = 200
             valid = {"id": 1358100899, "full_name": "llhzx2018/" + repo,
@@ -69,9 +69,9 @@ class TestOwnerCommentGateway(unittest.TestCase):
             with self.assertRaises(InvalidTask):
                 verify_p07_repository(repo, "synthetic-test-token", opener=opener)
         with self.assertRaises(InvalidTask):
-            verify_p07_repository("other", "synthetic-test-token", opener=Mock())
+            verify_p07_repository("other", "synthetic-test-token", opener=MagicMock())
         with self.assertRaises(InvalidTask):
-            verify_p07_repository("app-server-ops", "", opener=Mock())
+            verify_p07_repository("app-server-ops", "", opener=MagicMock())
         job["project"] = "P08"
         with self.assertRaises(InvalidTask):
             admit(event(job))
