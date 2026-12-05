@@ -260,7 +260,16 @@ def verify_live(token: str) -> list[str]:
         return [_failure("LIVE_AUTHORITY_HTTP", str(exc.code))]
     except Exception as exc:  # public-safe class only; never print token or source bodies
         return [_failure("LIVE_AUTHORITY_READ", type(exc).__name__)]
-    return verify_registry(registry) + verify_infra_authority(authority)
+    failures = verify_registry(registry) + verify_infra_authority(authority)
+    if failures:
+        return failures
+    try:
+        actual, source = read_agent_route(token)
+    except Exception as exc:
+        return [_failure("LIVE_AGENT_ROUTE_READ", type(exc).__name__)]
+    print("AGENT_CANONICAL_PRIVATE_IDENTITY=PASS")
+    print("AGENT_CURRENT_SOURCE_SHA=" + source)
+    return failures
 
 
 def main(argv: list[str] | None = None) -> int:
