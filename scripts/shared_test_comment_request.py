@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import urllib.request
 from pathlib import Path
 
 from shared_test_router import InvalidTask, route, validate
@@ -21,10 +22,41 @@ TEST_IDS = {"git-integrity", "python-syntax"}
 PROJECT_REPOS = {
     "P11": {"vf-startnew"},
     "P12": {"vf-doc"},
-    "P07": {"vf-server-ops"},
+    "P07": {"vf-server-ops", "app-server-ops"},
     "P08": {"vf-adops"},
     "S01": {"vf-tools-theme", "vf-tools-ops", "vf-tools-m3u8"},
 }
+
+
+def verify_p07_repository(repo: str, token: str, *, opener=None) -> None:
+    """Bind both approved names to the same existing private repository before checkout."""
+    if repo not in PROJECT_REPOS["P07"] or not token:
+        raise InvalidTask("P07_REPOSITORY_IDENTITY")
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = opener if opener is not None else urllib.request.build_opener(NoRedirect())
+    name = "llhzx2018/" + repo
+    req = urllib.request.Request(
+        "https://api.github.com/repos/" + name,
+        headers={"Authorization": "Bearer " + token,
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": "VF-Public-Repository-Identity"},
+    )
+    try:
+        with opener.open(req, timeout=20) as response:
+            if response.status != 200:
+                raise InvalidTask("P07_REPOSITORY_IDENTITY")
+            data = response.read(65537)
+        if len(data) > 65536:
+            raise InvalidTask("P07_REPOSITORY_IDENTITY")
+        meta = json.loads(data)
+        if (not isinstance(meta, dict) or meta.get("id") != 1358100899
+                or meta.get("full_name") != name or meta.get("private") is not True
+                or meta.get("default_branch") != "main"):
+            raise InvalidTask("P07_REPOSITORY_IDENTITY")
+    except (ValueError, OSError, TypeError) as exc:
+        raise InvalidTask("P07_REPOSITORY_IDENTITY") from None
 
 
 def parse_owner_comment(event: dict, *, actor: str, triggering_actor: str) -> dict:
@@ -69,6 +101,12 @@ def parse_owner_comment(event: dict, *, actor: str, triggering_actor: str) -> di
 
 def main() -> int:
     try:
+        if sys.argv[1:] == ["--verify-p07-repository"]:
+            verify_p07_repository(os.environ.get("VF_REPO", ""), os.environ.get("VF_PRIVATE_READ_TOKEN", ""))
+            print("P07_CANONICAL_PRIVATE_REPOSITORY=PASS")
+            return 0
+        if sys.argv[1:]:
+            raise InvalidTask("INVALID_ARGS")
         if os.environ.get("GITHUB_EVENT_NAME") != "issue_comment":
             raise InvalidTask("NOT_COMMENT_EVENT")
         event_file = Path(os.environ["GITHUB_EVENT_PATH"])

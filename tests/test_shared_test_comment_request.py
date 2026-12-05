@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from shared_test_comment_request import OWNER, CONTROL_PR, PREFIX, parse_owner_comment, InvalidTask
+from shared_test_comment_request import OWNER, CONTROL_PR, PREFIX, parse_owner_comment, InvalidTask, verify_p07_repository
 
 
 def request():
@@ -41,6 +41,44 @@ class TestOwnerCommentGateway(unittest.TestCase):
         self.assertEqual(got["tree_sha"], "b" * 40)
         self.assertEqual(got["test_id"], "git-integrity")
         self.assertNotIn("command", got)
+
+    def test_p07_rename_identity(self):
+        from unittest.mock import Mock
+        from urllib.error import HTTPError
+        for repo in ("vf-server-ops", "app-server-ops"):
+            job = request()
+            job["project"] = "P07"
+            job["source"]["repo"] = "llhzx2018/" + repo
+            self.assertEqual(admit(event(job))["repo"], repo)
+            opener = Mock()
+            response = opener.open.return_value.__enter__.return_value
+            response.status = 200
+            valid = {"id": 1358100899, "full_name": "llhzx2018/" + repo,
+                     "private": True, "default_branch": "main"}
+            response.read.return_value = json.dumps(valid).encode()
+            verify_p07_repository(repo, "synthetic-test-token", opener=opener)
+            self.assertEqual(opener.open.call_args.args[0].full_url,
+                             "https://api.github.com/repos/llhzx2018/" + repo)
+            for invalid in (dict(valid, id=1), dict(valid, private=False),
+                            dict(valid, full_name="llhzx2018/other"),
+                            dict(valid, default_branch="other")):
+                response.read.return_value = json.dumps(invalid).encode()
+                with self.assertRaises(InvalidTask):
+                    verify_p07_repository(repo, "synthetic-test-token", opener=opener)
+            opener.open.side_effect = HTTPError("https://api.github.com", 301, "redirect", {}, None)
+            with self.assertRaises(InvalidTask):
+                verify_p07_repository(repo, "synthetic-test-token", opener=opener)
+        with self.assertRaises(InvalidTask):
+            verify_p07_repository("other", "synthetic-test-token", opener=Mock())
+        with self.assertRaises(InvalidTask):
+            verify_p07_repository("app-server-ops", "", opener=Mock())
+        job["project"] = "P08"
+        with self.assertRaises(InvalidTask):
+            admit(event(job))
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/shared-test-on-demand.yml").read_text()
+        self.assertIn("P07:app-server-ops", workflow)
+        self.assertIn("--verify-p07-repository", workflow)
+        self.assertLess(workflow.index("--verify-p07-repository"), workflow.index("Exact private source transient checkout"))
 
     def test_foreign_actor_and_rerun_actor_refused(self):
         with self.assertRaisesRegex(InvalidTask, "COMMENT_OWNER_NOT_VERIFIED"):
