@@ -67,58 +67,90 @@ jobs:
         run: python scripts/check_estate_anti_drift.py --live
 
   entry-regressions:
+    # One-case A05 control-only missing GOV checks. Temporary PR, never merge.
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.entry_check) ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.user.login == 'llhzx2018' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       startsWith(github.head_ref, 'maintenance/gov-entry-'))
+      github.event_name == 'pull_request' &&
+      github.repository_id == '1334918847' &&
+      github.repository == 'llhzx2018/core-free-runner-public' &&
+      github.actor == 'llhzx2018' &&
+      github.event.pull_request.user.login == 'llhzx2018' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'maintenance/gov-entry-a05-exact-397'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      GOV_REF: ${{ inputs.gov_source_sha || 'main' }}
     steps:
-      - name: Validate read-only source selection
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          [[ "$GOV_REF" = main || "$GOV_REF" =~ ^[a-f0-9]{40}$ ]] || exit 78
+      - name: Checkout exact A05 control candidate privately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/vf-server-ops
+          ref: 8429bce5503247dd4518e8246b2b250d753c6ff4
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: private-product-src
 
-      - name: Checkout transient governance source
+      - name: Checkout exact canonical governance privately
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: llhzx2018/gov-doc
-          ref: ${{ env.GOV_REF }}
+          ref: 8c95bdb832b8965377aa01a4c447391b7ef386e7
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
           persist-credentials: false
-          path: gov-entry-source
+          fetch-depth: 1
+          path: gov-policy-src
 
-      - name: Bind exact governance source
+      - name: Bind exact missing native authority checks and original candidate scope
         shell: bash
         run: |
           set -Eeuo pipefail
-          SOURCE_SHA="$(git -C gov-entry-source rev-parse HEAD)"
-          if [ "$GOV_REF" != main ]; then test "$SOURCE_SHA" = "$GOV_REF"; fi
-          echo "GOV_EXACT_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
-          echo "GOV_ENTRY_SOURCE_SHA=$SOURCE_SHA"
+          set +x
+          umask 077
+          test "$(git -C private-product-src rev-parse HEAD)" = 8429bce5503247dd4518e8246b2b250d753c6ff4
+          test "$(git -C private-product-src rev-parse 'HEAD^{tree}')" = c340c94fc3aff071c2aaacfa7b4e863e8b050365
+          test "$(git -C private-product-src rev-parse origin/main)" = 797763715d0d11a7ffaf9800a529d60b412e7c3b
+          test "$(git -C private-product-src merge-base HEAD origin/main)" = 797763715d0d11a7ffaf9800a529d60b412e7c3b
+          test "$(git -C gov-policy-src rev-parse HEAD)" = 8c95bdb832b8965377aa01a4c447391b7ef386e7
+          test "$(git -C private-product-src remote get-url origin)" = https://github.com/llhzx2018/vf-server-ops
+          test "$(git -C gov-policy-src remote get-url origin)" = https://github.com/llhzx2018/gov-doc
+          echo 'A05_EXACT_SOURCE_TREE_BASE_GOV=PASS'
 
-      - name: Verify identity and coverage regressions
+      - name: Execute only previously blocked shared authority and exact Git diff gates
         shell: bash
         run: |
           set -Eeuo pipefail
-          if python3 -m unittest discover -s gov-entry-source/governance/agent -p test_repository_entry.py > "$RUNNER_TEMP/entry-tests.log" 2>&1; then
-            echo 'GOV_ENTRY_REGRESSIONS=PASS'
+          set +x
+          umask 077
+          gov="$GITHUB_WORKSPACE/gov-policy-src"
+          log="$RUNNER_TEMP/a05-397-private.log"
+          trap 'rm -f "$log"' EXIT
+          cd private-product-src
+          if python3 -B .github/checks/check_gov_doc_ci.py --project-root . --gov-root "$gov" --project-id P07 --profile cli --workflow .github/workflows/ci.yml --require-git > "$log" 2>&1; then
+            echo 'A05_GOV_DOC_PUBLIC_AUTHORITY=PASS'
           else
-            echo 'GOV_ENTRY_REGRESSIONS=FAIL'
+            echo 'A05_GOV_DOC_PUBLIC_AUTHORITY=FAIL'
+            exit 1
+          fi
+          if python3 -B -m unittest discover -s "$gov/governance/agent" -p 'test_code_architecture_lint.py' -q > "$log" 2>&1; then
+            echo 'A05_GOV_ARCHITECTURE_REGRESSIONS=PASS'
+          else
+            echo 'A05_GOV_ARCHITECTURE_REGRESSIONS=FAIL'
+            exit 1
+          fi
+          if python3 -B .github/checks/architecture_gate.py --manifest .github/checks/code_architecture.json --gov-root "$gov" --git-root . --base-sha 797763715d0d11a7ffaf9800a529d60b412e7c3b --head-sha 8429bce5503247dd4518e8246b2b250d753c6ff4 > "$log" 2>&1; then
+            echo 'A05_EXACT_PR_ARCHITECTURE=PASS'
+          else
+            echo 'A05_EXACT_PR_ARCHITECTURE=FAIL'
             exit 1
           fi
 
-      - name: Cleanup transient private source and logs
+      - name: Erase exact private workspaces and temporary log
         if: always()
         shell: bash
         run: |
-          rm -rf gov-entry-source
-          rm -f "$RUNNER_TEMP/entry-tests.log"
+          rm -rf -- private-product-src gov-policy-src
+          rm -f "$RUNNER_TEMP/a05-397-private.log"
+          test ! -e private-product-src && test ! -e gov-policy-src
+          echo 'A05_TRANSIENT_PRIVATE_CLEANUP=PASS'
 
   cross-project-discover:
     name: Discover eight current PR heads and current GOV-DOC SHA
