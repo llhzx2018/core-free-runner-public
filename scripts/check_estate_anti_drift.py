@@ -31,13 +31,32 @@ DYNAMIC_REPOSITORY_KEYS = {
 REQUIRED_CURRENT_INFRASTRUCTURE = {
     "llhzx2018/core-updates",
     "llhzx2018/core-free-runner-public",
-    "llhzx2018/core-free-runner-private",
     "llhzx2018/gov-doc",
 }
 
 
 AGENT_REPOSITORIES = {"llhzx2018/core-agent", "llhzx2018/system-agent"}
 AGENT_REPOSITORY_ID = 1336580357
+PRIVATE_RUNNER_REPOSITORIES = {"llhzx2018/core-free-runner-private", "llhzx2018/system-runner-private"}
+PRIVATE_RUNNER_REPOSITORY_ID = 1334919371
+
+
+def private_runner_repository(current: str, registry: dict, authority: dict) -> str:
+    """Current, existing estate registry and machine infra must agree."""
+    section = current.split("## 7. Infrastructure Router", 1)[1].split("## 8.", 1)[0]
+    names = re.findall(r"(?m)^PRIVATE\s*=\s*(llhzx2018/[a-z0-9-]+)\s*$", section)
+    rows = [r for r in registry["repositories"] if r.get("repository") in PRIVATE_RUNNER_REPOSITORIES]
+    if len(names) != 1 or names[0] not in PRIVATE_RUNNER_REPOSITORIES or len(rows) != 1:
+        raise ValueError("PRIVATE_RUNNER_CANONICAL_ROUTE")
+    row = rows[0]
+    if row["repository"] != names[0] or authority.get("private_runner") != names[0] or row.get("lifecycle") != "ACTIVE" or row.get("route_status") != "CURRENT_ROUTE":
+        raise ValueError("PRIVATE_RUNNER_ROUTE_DRIFT")
+    return names[0]
+
+
+def verify_private_runner_identity(expected: str, repo: dict) -> None:
+    if expected not in PRIVATE_RUNNER_REPOSITORIES or repo.get("full_name") != expected or repo.get("id") != PRIVATE_RUNNER_REPOSITORY_ID or repo.get("private") is not True or repo.get("default_branch") != "main":
+        raise ValueError("PRIVATE_RUNNER_PRIVATE_IDENTITY")
 
 
 def agent_repository(current: str, registry: dict) -> str:
@@ -58,7 +77,7 @@ def verify_agent_identity(expected: str, repo: dict) -> None:
         raise ValueError("AGENT_PRIVATE_IDENTITY")
 
 
-def read_agent_route(token: str) -> tuple[str, str]:
+def read_agent_route(token: str, *, verify_private_route: bool = False) -> tuple[str, str]:
     # Do not follow redirects or expose private authority contents.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -84,7 +103,18 @@ def read_agent_route(token: str) -> tuple[str, str]:
         if result["encoding"] != "base64":
             raise ValueError("GOV_FILE_ENCODING")
         return base64.b64decode(result["content"]).decode("utf-8")
-    actual = agent_repository(file("CURRENT.md"), json.loads(file(REGISTRY_PATH)))
+    current = file("CURRENT.md")
+    registry = json.loads(file(REGISTRY_PATH))
+    if verify_private_route:
+        private = private_runner_repository(current, registry, json.loads(file(INFRA_AUTHORITY_PATH)))
+        verify_private_runner_identity(private, get("/repos/" + private))
+        private_source = get("/repos/" + private + "/git/ref/heads/main")["object"]["sha"]
+        if not re.fullmatch(r"[a-f0-9]{40}", private_source):
+            raise ValueError("PRIVATE_RUNNER_SOURCE_IDENTITY")
+        receipt = get("/repos/" + private + "/contents/docs/authority/CURRENT.md?ref=" + private_source)
+        if receipt.get("type") != "file" or receipt.get("encoding") != "base64" or not base64.b64decode(receipt["content"], validate=False).strip():
+            raise ValueError("PRIVATE_RUNNER_CURRENT_UNREADABLE")
+    actual = agent_repository(current, registry)
     verify_agent_identity(actual, get("/repos/" + actual))
     source = get("/repos/" + actual + "/git/ref/heads/main")["object"]["sha"]
     if not re.fullmatch(r"[a-f0-9]{40}", source) or get(gov + "/git/ref/heads/main")["object"]["sha"] != ref:
@@ -147,6 +177,14 @@ def verify_registry(registry: dict) -> list[str]:
         if item.get("lifecycle") != "ACTIVE" or item.get("route_status") != "CURRENT_ROUTE":
             failures.append(_failure("REQUIRED_INFRA_NOT_CURRENT", repository))
 
+    private_names = PRIVATE_RUNNER_REPOSITORIES.intersection(by_repo)
+    if len(private_names) != 1:
+        failures.append("PRIVATE_RUNNER_CANONICAL_ROUTE")
+    for repository in private_names:
+        item = by_repo[repository]
+        if item.get("lifecycle") != "ACTIVE" or item.get("route_status") != "CURRENT_ROUTE":
+            failures.append(_failure("REQUIRED_INFRA_NOT_CURRENT", repository))
+
     for repository in sorted(REQUIRED_CURRENT_INFRASTRUCTURE):
         item = by_repo.get(repository)
         if item is None:
@@ -178,7 +216,7 @@ def verify_infra_authority(authority: dict) -> list[str]:
         failures.append(_failure("INFRA_AUTHORITY_STATUS", str(authority.get("status"))))
     if authority.get("public_runner") != "llhzx2018/core-free-runner-public":
         failures.append("PUBLIC_RUNNER_ROUTE_DRIFT")
-    if authority.get("private_runner") != "llhzx2018/core-free-runner-private":
+    if authority.get("private_runner") not in PRIVATE_RUNNER_REPOSITORIES:
         failures.append("PRIVATE_RUNNER_ROUTE_DRIFT")
     if "legacy_runner" in authority:
         failures.append("LEGACY_RUNNER_ACTIVE_KEY_PRESENT")
@@ -264,9 +302,10 @@ def verify_live(token: str) -> list[str]:
     if failures:
         return failures
     try:
-        actual, source = read_agent_route(token)
+        actual, source = read_agent_route(token, verify_private_route=True)
     except Exception as exc:
-        return [_failure("LIVE_AGENT_ROUTE_READ", type(exc).__name__)]
+        return [_failure("LIVE_CANONICAL_ROUTE_READ", type(exc).__name__)]
+    print("PRIVATE_RUNNER_CANONICAL_PRIVATE_IDENTITY_AND_CURRENT_READ=PASS")
     print("AGENT_CANONICAL_PRIVATE_IDENTITY=PASS")
     print("AGENT_CURRENT_SOURCE_SHA=" + source)
     return failures
