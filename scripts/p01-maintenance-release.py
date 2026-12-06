@@ -241,7 +241,8 @@ def main() -> None:
         "maintenance_release": {
             "schema_unchanged": True,
             "migrations_unchanged": True,
-            "updater_mechanism_unchanged": True,
+            "updater_mechanism_unchanged": not bool(modified_updaters),
+            "exact_approved_rename_transport_only": bool(modified_updaters),
             "atomic_interruption_recovery": True,
             "builder": "core-free-runner-public/scripts/p01-maintenance-release.py",
         },
