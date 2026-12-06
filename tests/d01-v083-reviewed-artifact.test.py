@@ -89,5 +89,88 @@ class TestOneCasePreRelease(unittest.TestCase):
         self.assertEqual(len(MODULE.FILES), 8)
         self.assertNotIn('gh release create', MODULE.BASE_TITLE)
 
+class TestExactPrivateHoldTransfer(unittest.TestCase):
+    def synthetic(self, path):
+        import hashlib
+        original = {}
+        for index, name in enumerate(MODULE.FILES):
+            payload = ("NONPRIVATE_SYNTHETIC_" + str(index)).encode()
+            file = path / name
+            file.write_bytes(payload)
+            original[name] = (len(payload), hashlib.sha256(payload).hexdigest())
+        return original
+
+    def test_private_hold_exact_eight_and_tampering_refused(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(prefix='d01-synthetic-') as tmp:
+            root = Path(tmp)
+            source = root / 'release-inputs' / 'v0.8.3'
+            source.mkdir(parents=True)
+            fake = self.synthetic(source)
+            with patch.object(MODULE, 'HOLD_BYTES_SHA', fake):
+                self.assertTrue(MODULE.verify_hold_file_set(source))
+                extra = source / 'extra-private-file'
+                extra.write_text('should be rejected')
+                with self.assertRaisesRegex(RuntimeError, 'EXACT_EIGHT_TRANSFER_FILES'):
+                    MODULE.verify_hold_file_set(source)
+                extra.unlink()
+                victim = source / MODULE.SITE
+                original = victim.read_bytes()
+                victim.write_bytes(original + b'TAMPER')
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_HOLD_BYTES'):
+                    MODULE.verify_hold_file_set(source)
+                victim.write_bytes(original)
+                victim.unlink()
+                victim.symlink_to(source / MODULE.REGISTRY)
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_HOLD_BYTES'):
+                    MODULE.verify_hold_file_set(source)
+
+    def test_private_hold_single_commit_parent_scope_and_cleanup_contract(self):
+        import tempfile
+        from pathlib import Path
+        head = 'e' * 40
+        expected_paths = sorted(MODULE.HOLD_ROOT + '/' + name for name in MODULE.FILES)
+        with tempfile.TemporaryDirectory(prefix='d01-synthetic-') as tmp:
+            root = Path(tmp)
+            checkout = root / 'checkout'
+            source = checkout / MODULE.HOLD_ROOT
+            source.mkdir(parents=True)
+            fake = self.synthetic(source)
+            out = root / 'out'
+            def git(*cmd, **_):
+                command = cmd[3]
+                if command == 'rev-parse':
+                    return head
+                if command == 'rev-list':
+                    return head + ' ' + MODULE.HOLD_BASE
+                if command == 'diff':
+                    return '\n'.join(expected_paths)
+                if command == 'status':
+                    return ''
+                raise AssertionError('unexpected git command: ' + repr(cmd))
+            with patch.object(MODULE, 'HOLD_BYTES_SHA', fake), \
+                 patch.object(MODULE, 'execute', side_effect=git), \
+                 patch.object(MODULE, 'validate_staged_packages', side_effect=lambda d: d):
+                self.assertEqual(MODULE.verify_private_hold_checkout(checkout, out), out)
+                self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(MODULE.FILES))
+                def fake_bad_parent(*cmd, **kw):
+                    result = git(*cmd, **kw)
+                    if cmd[3] == 'rev-list':
+                        return head + ' ' + 'f'*40
+                    return result
+                with patch.object(MODULE, 'execute', side_effect=fake_bad_parent):
+                    with self.assertRaisesRegex(RuntimeError, 'HOLD_SINGLE_COMMIT'):
+                        MODULE.verify_private_hold_checkout(checkout, root/'invalid')
+                def fake_extra_path(*cmd, **kw):
+                    result = git(*cmd, **kw)
+                    if cmd[3] == 'diff':
+                        return result + '\nsrc/product.vue'
+                    return result
+                with patch.object(MODULE, 'execute', side_effect=fake_extra_path):
+                    with self.assertRaisesRegex(RuntimeError, 'HOLD_ONLY_ORIGINAL_EIGHT_FILES'):
+                        MODULE.verify_private_hold_checkout(checkout, root/'invalid')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

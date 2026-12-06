@@ -40,6 +40,23 @@ GO_TITLE = 'release(D01): v0.8.3 4c164648 ORIGINAL-15981651708 OWNER-FORMAL-GO'
 FILES = (SITE, REGISTRY, 'SHA256SUMS', 'RELEASE_PROVENANCE.json',
          'STATIC_BROWSER_PROOF.json', 'VF-UI-v0.8.3-Usage-ZH.md',
          'VF-UI-v0.8.3-Registry-AI.md', 'VF-UI-v0.8.3-Pages-Owner.md')
+
+# Only the eight bytes-exact files transferred by an already authorized Owner reader.
+# This private-Git path is not a retry of the Public Publisher's denied Actions API.
+HOLD_BRANCH = 'd01-v083-original-artifact-hold'
+HOLD_ROOT = 'release-inputs/v0.8.3'
+HOLD_BASE = 'cbfe30969ae6b98e4b00958113ba692fd737e6d9'
+HOLD_BYTES_SHA = {
+    'vf-ui-site-v0.8.3.zip': (802333, '342caa804a4f198ecf400f7ac51f29cd46639358f9a88864a43ea78bef159c38'),
+    'vf-ui-registry-v0.8.3.zip': (467429, '4925110e7fc9de951cfcf035bfe0eeb6cae65633be9498c78800d46993d1d0d0'),
+    'SHA256SUMS': (180, '2d0f14d82b7a8b6f1bb671171886044ea164c96da4dd76c1f9485472a2b488d0'),
+    'RELEASE_PROVENANCE.json': (861, '92642794f4ffa15ce6edbf6a3bfb7f05987b24daf61f41e531a414796a50880b'),
+    'STATIC_BROWSER_PROOF.json': (1493, 'b152fb91d69c0146e4f91ea7166c97fc74aea741ea4d92f249da8fd2578bb7d4'),
+    'VF-UI-v0.8.3-Usage-ZH.md': (2257, 'be787b8bf8a98fd7f3c632d35d47bd78b4608754d89a0fb487bea20520447c62'),
+    'VF-UI-v0.8.3-Registry-AI.md': (3709, '5dbe959f3c2572223c352c460cac07fc91129359b4e27ff47248a20709f57280'),
+    'VF-UI-v0.8.3-Pages-Owner.md': (999, 'd660e57fc21ed685d8f475804ad8bd681eb4a084098816ab58b7b3e8ecde023b'),
+}
+
 WORKFLOW = '.github/workflows/d01-v083-reviewed-artifact-onecase.yml'
 SCRIPT = 'scripts/d01-v083-reviewed-artifact-onecase.py'
 TEST = 'tests/d01-v083-reviewed-artifact.test.py'
@@ -163,6 +180,11 @@ def verify_original(artifact, out):
                 all(x['resources'] == 106 and x['errors'] == 0 and
                     x['external'] == 0 and x['overflow'] is False for x in proof['checks']),
                 'ORIGINAL_318_RESOURCES')
+    return validate_staged_packages(out)
+
+
+def validate_staged_packages(out):
+    require(set(p.name for p in out.iterdir()) == set(FILES), 'EIGHT_ONLY_STAGED_PACKAGES')
     require((out / SITE).stat().st_size == SITE_BYTES and
             hash_file(out / SITE) == SITE_SHA and
             (out / REGISTRY).stat().st_size == REGISTRY_BYTES and
@@ -211,13 +233,42 @@ def verify_original(artifact, out):
     print('D01_ORIGINAL_RELEASE_PACKAGE_PROOF=PASS')
     return out
 
-def download_artifact(token, path):
-    url = 'https://api.github.com/repos/' + REPO + '/actions/artifacts/' + str(ART_ID) + '/zip'
-    subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location',
-                    '--proto', '=https', '--proto-redir', '=https', '--max-time', '300',
-                    '-H', 'Authorization: Bearer ' + token,
-                    '-H', 'Accept: application/vnd.github+json',
-                    '-o', str(path), url], check=True)
+def verify_hold_file_set(source_dir):
+    """Byte-identity gate usable with private checkout and synthetic negative tests."""
+    require(source_dir.is_dir() and not source_dir.is_symlink(), 'PRIVATE_HOLD_DIRECTORY')
+    require(set(p.name for p in source_dir.iterdir()) == set(FILES) ==
+            set(HOLD_BYTES_SHA), 'EXACT_EIGHT_TRANSFER_FILES')
+    for name, (size, sha) in HOLD_BYTES_SHA.items():
+        item = source_dir / name
+        require(stat.S_ISREG(item.lstat().st_mode) and
+                item.stat().st_size == size and
+                hash_file(item) == sha, 'ORIGINAL_HOLD_BYTES:' + name)
+    return True
+
+def verify_private_hold_checkout(checkout, out):
+    """A03-style one-commit hold: private D01 Git only, never Public Git/Artifact."""
+    require(checkout.is_dir() and not checkout.is_symlink(), 'D01_PRIVATE_HOLD_CHECKOUT')
+    def git(*a):
+        return execute('git', '-C', str(checkout), *a)
+    head = git('rev-parse', 'HEAD')
+    parents = git('rev-list', '--parents', '-n', '1', 'HEAD').split()
+    require(parents == [head, HOLD_BASE], 'HOLD_SINGLE_COMMIT_ON_EXACT_D01_MAIN')
+    changed = set(git('diff', '--name-only', HOLD_BASE, 'HEAD').splitlines())
+    expected = {HOLD_ROOT + '/' + n for n in FILES}
+    require(changed == expected and len(changed) == 8, 'HOLD_ONLY_ORIGINAL_EIGHT_FILES')
+    require(not git('status', '--porcelain', '--untracked-files=all'), 'HOLD_CHECKOUT_CLEAN')
+    transferred = checkout / HOLD_ROOT
+    verify_hold_file_set(transferred)
+    require(not out.exists(), 'PRIVATE_STAGE_ALREADY_EXISTS')
+    out.mkdir(mode=0o700, parents=True)
+    for name in FILES:
+        data = transferred / name
+        target = out / name
+        shutil.copyfile(data, target)
+        target.chmod(0o600)
+    print('D01_V083_PRIVATE_D01_GIT_EIGHT_BYTE_EXACT_HOLD=PASS commit=' + head)
+    return validate_staged_packages(out)
+
 
 def publisher_write_probe(write_token):
     r = api(REPO, token=write_token)
@@ -303,9 +354,7 @@ def main():
     root = Path(args.tmp)
     require(not root.exists(), 'FRESH_PRIVATE_TMP')
     root.mkdir(parents=True, mode=0o700)
-    archive = root / 'original.zip'
-    download_artifact(write_token, archive)
-    packages = verify_original(archive, root / 'packages')
+    packages = verify_private_hold_checkout(Path('private-hold'), root / 'packages')
     if args.mode == 'publish':
         release_exact(write_token, packages)
     else:
