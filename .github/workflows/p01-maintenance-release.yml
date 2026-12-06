@@ -32,6 +32,40 @@ jobs:
           set -Eeuo pipefail
           python3 -m py_compile scripts/p01-maintenance-release.py
           python3 scripts/p01-maintenance-release.py --help >/dev/null
+          python3 - <<'PY'
+          import hashlib, importlib.util
+          from pathlib import Path
+          from types import SimpleNamespace
+          file = Path("scripts/p01-maintenance-release.py")
+          spec = importlib.util.spec_from_file_location("p01_maintenance_existing", file)
+          assert spec and spec.loader
+          module = importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+          f = module.qualifies_v518_rename_only
+          target = {
+              "app/CoreUpdates/GitHubClient.php": b"synthetic-rename-client",
+              "app/CoreUpdates/GitHubMajorReleaseMethods.php": b"synthetic-rename-trait",
+          }
+          def git_blob(b):
+              return hashlib.sha1(b"blob " + str(len(b)).encode() + b"\0" + b).hexdigest()
+          case = {
+              "version": "2.47.518", "source_version": "2.47.516",
+              "source_tree": "f" * 40,
+              "pinned_blobs": {k: git_blob(v) for k, v in target.items()},
+          }
+          identity = SimpleNamespace(version="2.47.518", source_version="2.47.516", target_tree="f" * 40)
+          assert f(identity,target,expected=case)
+          for bad in (
+              SimpleNamespace(version="2.47.517", source_version=identity.source_version,target_tree=identity.target_tree),
+              SimpleNamespace(version=identity.version,source_version="2.47.515",target_tree=identity.target_tree),
+              SimpleNamespace(version=identity.version,source_version=identity.source_version,target_tree="e" * 40),
+          ):
+              assert not f(bad,target,expected=case)
+          for key in target:
+              changed=dict(target);changed[key]+=b"-tampered"
+              assert not f(identity,changed,expected=case)
+          assert not f(identity,target)  # cannot bypass production exact Git blobs with synthetic bytes
+          print("P01_V518_NARROW_ATOMIC_EXCEPTION_POSITIVE_NEGATIVE=PASS")
+          PY
           if [ -f release-requests/P01.json ]; then
             jq -e '
               .project_id == "P01" and
@@ -146,6 +180,15 @@ jobs:
           rm -rf "$REL"
           mkdir -p "$REL/full" "$REL/update"
           gh release download "$BASE_TAG" -R "$PRODUCT_REPO" -D "$REL"             -p "VF-Start-V${SOURCE}-FULL.zip"             -p "VF_Start_V${SOURCE}_UPDATE.zip"
+          if [ "$VERSION" = '2.47.518' ]; then
+            test "$MODE" = 'maintenance'
+            test "$SOURCE" = '2.47.516'
+            test "$TARGET_TREE" = 'a680d54940c79c43cda6bd374f89cfe0de0b2b94'
+            test "$BASE_COMMIT" = 'ab49e83c4715cc9246c4333679fc5388e554cc98'
+            test "$(sha256sum "$REL/VF-Start-V2.47.516-FULL.zip" | awk '{print $1}')" = '016edb85c7cfa48bf939d69fce1f0925f6f50647fded286a5b6df3789ca580ce'
+            test "$(sha256sum "$REL/VF_Start_V2.47.516_UPDATE.zip" | awk '{print $1}')" = '962a3b084b5bf2294baa092bb1098b6ea8f52b999bf24dcb92a0064ddad325a8'
+            echo P01_V518_REAL_ISSUED_V516_SOURCE_FULL_ATOMIC_BYTES=PASS
+          fi
           unzip -q "$REL/VF-Start-V${SOURCE}-FULL.zip" -d "$REL/full"
           unzip -q "$REL/VF_Start_V${SOURCE}_UPDATE.zip" -d "$REL/update"
           test "$(tr -d '\r\n ' < "$REL/full/VERSION.txt")" = "$SOURCE"
@@ -196,6 +239,10 @@ jobs:
           grep -Fx 'P01_CANONICAL_ZERO_DEBT_REQUIRED=PASS' /tmp/p01-canonical.txt
           test -z "$(git -C candidate status --porcelain)"
           echo P01_CANONICAL_RELEASE_PROOF=PASS
+          if [ "$VERSION" = '2.47.518' ]; then
+            php candidate/tests/unit/update_repository_rename_contract.php | grep -Fx 'P01_RENAME_ROUTE_FIXTURES_PASS'
+            echo P01_V518_UPDATE_REDIRECT_TRUST_NEGATIVE=PASS
+          fi
 
       - name: Build exact maintenance artifacts
         shell: bash
