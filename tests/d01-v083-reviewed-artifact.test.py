@@ -152,7 +152,12 @@ class TestExactPrivateHoldTransfer(unittest.TestCase):
             with patch.object(MODULE, 'HOLD_BYTES_SHA', fake), \
                  patch.object(MODULE, 'execute', side_effect=git), \
                  patch.object(MODULE, 'validate_staged_packages', side_effect=lambda d: d):
-                self.assertEqual(MODULE.verify_private_hold_checkout(checkout, out), out)
+                # A synthetic fixture must never emit the genuine private-byte PASS receipt.
+                import contextlib, io
+                synthetic_stdout = io.StringIO()
+                with contextlib.redirect_stdout(synthetic_stdout):
+                    self.assertEqual(MODULE.verify_private_hold_checkout(checkout, out), out)
+                self.assertIn('commit=' + head, synthetic_stdout.getvalue())
                 self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(MODULE.FILES))
                 def fake_bad_parent(*cmd, **kw):
                     result = git(*cmd, **kw)
