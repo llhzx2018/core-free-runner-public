@@ -35,9 +35,12 @@ try {
     $step = 'ORIGINAL_INSTALL';
     if ($id==='A101') {
         $base=$root.'/wp-content/themes/vf-tools-theme';
+        $step='THEME_READ_INSTALLED_HEADER';
         $actual=(string)wp_get_theme('vf-tools-theme')->get('Version');
         if ($actual!==$oldVersion) throw new RuntimeException('OLD_THEME_VERSION');
+        $step='THEME_ORIGINAL_BOOTSTRAP';
         require_once $base.'/src/inc/update/bootstrap.php';
+        $step='THEME_ORIGINAL_CONSTRUCTOR';
         $source=new VF_Theme_Update_Source_V1($oldVersion);
         $client=new VF_Theme_Update_Client_V1($oldVersion);
         $locator='vf-tools-theme';
@@ -114,6 +117,8 @@ try {
 } catch (Throwable $e) {
     $kind=$e instanceof RuntimeException ? preg_replace('/[^A-Z0-9_]/','',strtoupper($e->getMessage())) : 'RUNTIME';
     if (strlen($kind)>100) $kind='GENERIC';
-    fwrite(STDERR,$id."_DRAFT_PROBE=FAIL;STAGE=".$step.";CLASS=".get_class($e).";KIND=".$kind."\n");
+    $symbol='';
+    if ($e instanceof Error && preg_match('/(?:undefined function|Class|undefined method)\\s+([A-Za-z_][A-Za-z0-9_\\\\:]*)/', $e->getMessage(), $match)) $symbol=$match[1];
+    fwrite(STDERR,$id."_DRAFT_PROBE=FAIL;STAGE=".$step.";CLASS=".get_class($e).";KIND=".$kind.($symbol!==''?";SYMBOL=".$symbol:'')."\n");
     exit(1);
 }
