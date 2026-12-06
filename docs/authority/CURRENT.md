@@ -1,4 +1,4 @@
-# core-free-runner-public · CURRENT
+# system-runner-public · CURRENT
 
 > 唯一 Current Infrastructure Authority 入口
 
