@@ -38,8 +38,20 @@ try {
         $step='THEME_READ_INSTALLED_HEADER';
         $actual=(string)wp_get_theme('vf-tools-theme')->get('Version');
         if ($actual!==$oldVersion) throw new RuntimeException('OLD_THEME_VERSION');
-        $step='THEME_ORIGINAL_BOOTSTRAP';
-        require_once $base.'/src/inc/update/bootstrap.php';
+        $step='THEME_ORIGINAL_UPDATE_CLASSES';
+        $updateBase=$base.'/src/inc/update';
+        /* Load only the exact *issued* updater classes: never mutate the package,
+           and avoid unrelated UI/bootstrap registrations in this read-only proof. */
+        foreach ([
+            'class-vf-theme-update-contract-v1.php',
+            'class-vf-wp-update-credential-v1.php',
+            'class-vf-theme-update-package-v1.php',
+            'class-vf-theme-update-source-v1.php',
+            'class-vf-theme-update-client-v1.php',
+        ] as $file) {
+            if (!is_file($updateBase.'/'.$file)) throw new RuntimeException('OLD_UPDATER_FILE_MISSING');
+            require_once $updateBase.'/'.$file;
+        }
         $step='THEME_ORIGINAL_CONSTRUCTOR';
         $source=new VF_Theme_Update_Source_V1($oldVersion);
         $client=new VF_Theme_Update_Client_V1($oldVersion);
