@@ -19,6 +19,36 @@ UPDATER_PATHS = (
     "app/CoreUpdates/GitHubClient.php",
 )
 
+# Exception is limited to the one reviewed repository-rename transport transition.
+# Ordinary maintenance releases still refuse *every* updater mechanism change.
+P01_V518_RENAME_TRANSITION = {
+    "source_version": "2.47.516",
+    "version": "2.47.518",
+    "source_tree": "a680d54940c79c43cda6bd374f89cfe0de0b2b94",
+    "pinned_blobs": {
+        "app/CoreUpdates/GitHubClient.php": "7b240d6450805966f7eb9e35a8f4a8778f36934a",
+        "app/CoreUpdates/GitHubMajorReleaseMethods.php": "e477c9e94660bfba38e2412994e6275aaf27a061",
+    },
+}
+
+
+def qualifies_v518_rename_only(args, target_files: dict[str, bytes],
+                               *, expected: dict | None = None) -> bool:
+    case = P01_V518_RENAME_TRANSITION if expected is None else expected
+    if (args.version != case["version"]
+            or args.source_version != case["source_version"]
+            or args.target_tree != case["source_tree"]):
+        return False
+    for path, pinned_git_blob in case["pinned_blobs"].items():
+        raw = target_files.get(path)
+        if not isinstance(raw, bytes):
+            return False
+        git_blob = hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+        if git_blob != pinned_git_blob:
+            return False
+    return True
+
+
 
 def die(message: str) -> "NoReturn":
     raise SystemExit(message)
@@ -167,9 +197,17 @@ def main() -> None:
     # Maintenance path deliberately rejects Schema/Migration and updater-mechanism changes.
     if subset(source_files, "migrations/") != subset(target_files, "migrations/"):
         die("maintenance release cannot change migrations")
-    for rel in UPDATER_PATHS:
-        if source_files.get(rel) != target_files.get(rel):
-            die("maintenance release cannot change updater mechanism: " + rel)
+    modified_updaters = [
+        rel for rel in UPDATER_PATHS if source_files.get(rel) != target_files.get(rel)
+    ]
+    if modified_updaters:
+        if (modified_updaters != ["app/CoreUpdates/GitHubClient.php"]
+                or not qualifies_v518_rename_only(args, target_files)):
+            die("maintenance release cannot change updater mechanism: "
+                + ",".join(modified_updaters))
+        # Independently pinned exact two-file Git blobs and target tree; the
+        # rest of the native existing-client upgrade/rollback gate is unchanged.
+        print("P01_V518_EXACT_RENAME_TRANSPORT_EXCEPTION=PASS")
 
     baseline_manifest = json.loads(baseline_all["release-manifest.json"].decode("utf-8"))
     if str(baseline_manifest.get("version", "")) != args.source_version:
