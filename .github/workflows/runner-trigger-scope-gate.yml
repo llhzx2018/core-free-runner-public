@@ -66,6 +66,116 @@ jobs:
           VF_PRIVATE_READ_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
         run: python scripts/check_estate_anti_drift.py --live
 
+  wp-rename-missing-authority:
+    # Bounded independent proof of previously blocked native steps. Never merge.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository_id == '1334918847' &&
+      github.repository == 'llhzx2018/system-runner-public' &&
+      github.actor == 'llhzx2018' &&
+      github.event.pull_request.user.login == 'llhzx2018' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'maintenance/wp-rename-missing-authority-20261206'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: S01-C01
+            repo: llhzx2018/vf-tools-theme
+            sha: 4b21e12bad0a4855b4502bf7944c92e20f0d1e4b
+            base: f681cc076abde944ea08c48a5b7397ae8fd25de7
+            tree: 05720461078c00aefa034f0fd12f7c2a6ef85ba9
+          - id: S01-C02
+            repo: llhzx2018/vf-tools-ops
+            sha: 357149f9959d81abb42206d44e9325705bfb1483
+            base: 1a1339f3122f0a9b24499b428ddbdbe68dda4524
+            tree: b6ea5d43c09115ee18eee73638e3af4115df0b67
+          - id: S01-C03
+            repo: llhzx2018/vf-tools-m3u8
+            sha: 3ee69f610da507686afdd03e5647842612151c9a
+            base: e73abecdac2cc6a3aa54351f6176952fdae48f6f
+            tree: ecfba5dc5189df6b672c4314399ae7ace6cea9f7
+    steps:
+      - name: Checkout exact private component transiently
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: private-product-src
+      - name: Checkout exact current governance transiently
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/gov-doc
+          ref: c24a28b6767fb31d916097cfc372be7add525afb
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          path: gov-policy-src
+      - name: Bind exact candidate and run only missing native gates
+        env:
+          TARGET_ID: ${{ matrix.id }}
+          TARGET_SHA: ${{ matrix.sha }}
+          TARGET_TREE: ${{ matrix.tree }}
+          TARGET_BASE: ${{ matrix.base }}
+          TARGET_REPO: ${{ matrix.repo }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          gov="$GITHUB_WORKSPACE/gov-policy-src"
+          log="$RUNNER_TEMP/wp-rename-private.log"
+          trap 'rm -f "$log"' EXIT
+          test "$(git -C gov-policy-src rev-parse HEAD)" = c24a28b6767fb31d916097cfc372be7add525afb
+          cd private-product-src
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TARGET_TREE"
+          test "$(git rev-parse origin/main)" = "$TARGET_BASE"
+          test "$(git merge-base HEAD origin/main)" = "$TARGET_BASE"
+          test "$(git remote get-url origin)" = "https://github.com/$TARGET_REPO"
+          echo "WP_EXACT_SOURCE_TREE_BASE_GOV=PASS;ID=$TARGET_ID"
+          if python3 -B .github/checks/check_gov_doc_ci.py --project-root . --gov-root "$gov" --project-id "$TARGET_ID" --profile wordpress_static --workflow .github/workflows/s01-static-modernization-contract.yml --require-git > "$log" 2>&1; then
+            echo "WP_GOV_AUTHORITY=PASS;ID=$TARGET_ID"
+          else
+            echo "WP_GOV_AUTHORITY=FAIL;ID=$TARGET_ID"; exit 1
+          fi
+          if python3 -B -m unittest discover -s "$gov/governance/agent" -p test_code_architecture_lint.py -q > "$log" 2>&1; then
+            echo "WP_SHARED_ARCH_REGRESSION=PASS;ID=$TARGET_ID"
+          else
+            echo "WP_SHARED_ARCH_REGRESSION=FAIL;ID=$TARGET_ID"; exit 1
+          fi
+          if python3 -B .github/checks/architecture_gate.py --manifest .github/checks/code_architecture.json --gov-root "$gov" --git-root . --base-sha "$TARGET_BASE" --head-sha "$TARGET_SHA" > "$log" 2>&1; then
+            echo "WP_EXACT_ARCHITECTURE=PASS;ID=$TARGET_ID"
+          else
+            echo "WP_EXACT_ARCHITECTURE=FAIL;ID=$TARGET_ID"; exit 1
+          fi
+          if python3 -m py_compile scripts/check_s01_static_modernization.py tests/unit/test_s01_static_modernization.py > "$log" 2>&1 && python3 scripts/check_s01_static_modernization.py --phase auto > "$log" 2>&1 && python3 -m unittest discover -s tests/unit -p test_s01_static_modernization.py > "$log" 2>&1; then
+            echo "WP_STATIC_SOURCE_AND_DENIAL=PASS;ID=$TARGET_ID"
+          else
+            echo "WP_STATIC_SOURCE_AND_DENIAL=FAIL;ID=$TARGET_ID"; exit 1
+          fi
+          if test -f package.json; then
+            if npm ci --no-audit --no-fund > "$log" 2>&1 && npm run typecheck > "$log" 2>&1 && npm run build > "$log" 2>&1; then
+              echo "WP_EXISTING_FRONTEND=PASS;ID=$TARGET_ID"
+            else
+              echo "WP_EXISTING_FRONTEND=FAIL;ID=$TARGET_ID"; exit 1
+            fi
+          else
+            echo "WP_EXISTING_FRONTEND=N_A;ID=$TARGET_ID"
+          fi
+      - name: Erase transient private workspaces and logs
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- private-product-src gov-policy-src
+          rm -f "$RUNNER_TEMP/wp-rename-private.log"
+          test ! -e private-product-src && test ! -e gov-policy-src
+          echo WP_TRANSIENT_PRIVATE_CLEANUP=PASS
+
   entry-regressions:
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.entry_check) ||
