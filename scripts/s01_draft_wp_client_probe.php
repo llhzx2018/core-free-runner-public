@@ -44,6 +44,8 @@ try {
     } elseif ($id==='A102') {
         $base=$root.'/wp-content/plugins/vf-ops';
         if (!is_file($base.'/vf-ops.php')) throw new RuntimeException('OLD_PLUGIN');
+        $activation=activate_plugin('vf-ops/vf-ops.php');
+        if (is_wp_error($activation)) throw new RuntimeException('OLD_OPS_ACTIVATION');
         require_once $base.'/vf-ops.php';
         if (!defined('VF_OPS_VERSION') || VF_OPS_VERSION!==$oldVersion) throw new RuntimeException('OLD_PLUGIN_VERSION');
         $source=new VF_Ops_Update_Source_V1($oldVersion);
@@ -52,6 +54,8 @@ try {
     } else {
         $base=$root.'/wp-content/plugins/vf-tool-m3u8';
         if (!is_file($base.'/vf-tool-m3u8.php')) throw new RuntimeException('OLD_PLUGIN');
+        $activation=activate_plugin('vf-tool-m3u8/vf-tool-m3u8.php');
+        if (is_wp_error($activation)) throw new RuntimeException('OLD_M3U8_ACTIVATION');
         require_once $base.'/vf-tool-m3u8.php';
         if (!defined('VF_TOOL_M3U8_VERSION') || VF_TOOL_M3U8_VERSION!==$oldVersion) throw new RuntimeException('OLD_PLUGIN_VERSION');
         $source=new VF_M3U8_Update_Source_V1($oldVersion);
