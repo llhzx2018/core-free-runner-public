@@ -66,6 +66,174 @@ jobs:
           VF_PRIVATE_READ_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
         run: python scripts/check_estate_anti_drift.py --live
 
+  rename-focused-proof:
+    # One-off exact-source proof; never merge this temporary Runner PR.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository_id == '1334918847' &&
+      github.repository == 'llhzx2018/system-runner-public' &&
+      github.actor == 'llhzx2018' &&
+      github.event.pull_request.user.login == 'llhzx2018' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'maintenance/update-rename-focused-proof-20261206'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: S02
+            repo: llhzx2018/core-updates
+            sha: 821e31de7324612b22fe65bd4cc604143e7c523f
+            base: 37b12e9163b0c0cb5aa5ba4e5e90223bf7fcc75f
+            base_ref: develop
+            tree: 3ca0c5825316ae8c0e71c81fceb351c8b6dc5395
+          - id: A01
+            repo: llhzx2018/vf-start
+            sha: ce41b1c1aa50590e871ec26ea8a12d10b65eb155
+            base: 158c3d75378c235720727fe9f29fb28e02e7b6c9
+            base_ref: main
+            tree: 7bc836ccfe75ab4be0ddffcb6dc630edbe64ef09
+          - id: A03
+            repo: llhzx2018/vf-infra
+            sha: 3cce3beb6d3c643506cd24db3460bac944331a2d
+            base: 40c4c6d0aca18f3a19e2f7f5cac2c3403664c81a
+            base_ref: main
+            tree: c852b511714fcc306ec8a8da0f44eb8a59902301
+          - id: A06
+            repo: llhzx2018/vf-adops
+            sha: 8661ad3ea5e1058861ad30fd4bef01fd64c03a5e
+            base: adedf9b67b76add98dee39b66879f12b245e10bd
+            base_ref: main
+            tree: 45d5ea8d62e9cfd1e1f64237b42027d363980db7
+          - id: A07
+            repo: llhzx2018/vf-startnew
+            sha: 23d32d24ac40c2bc671f3b3bac13730278fd330c
+            base: 28e5f234f6f666c96ffbadec39fa070cea88b4eb
+            base_ref: main
+            tree: 0a528a77b948822af538e63444c1af83e6316676
+          - id: A08
+            repo: llhzx2018/vf-doc
+            sha: cfff31bd2084ef7f5901361d374e012b66cff82a
+            base: fb7c50d5c0deb19c71976294bb85e0e6385456df
+            base_ref: main
+            tree: fb4a48fd2caebbb78887c6091b13b171202f986b
+    steps:
+      - name: Checkout exact private product transiently
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: private-product-src
+      - name: Checkout current GOV-DOC transiently
+        if: matrix.id != 'S02'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/gov-doc
+          ref: c24a28b6767fb31d916097cfc372be7add525afb
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          path: gov-policy-src
+      - name: Prepare existing PHP test runtime
+        if: matrix.id != 'A03'
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, sqlite3, fileinfo, sodium, zip, curl, mbstring, dom, xml, xmlwriter
+          tools: composer
+          coverage: none
+      - name: Bind exact source and run affected existing gates
+        shell: bash
+        env:
+          TARGET_ID: ${{ matrix.id }}
+          TARGET_REPO: ${{ matrix.repo }}
+          TARGET_SHA: ${{ matrix.sha }}
+          TARGET_TREE: ${{ matrix.tree }}
+          TARGET_BASE: ${{ matrix.base }}
+          BASE_REF: ${{ matrix.base_ref }}
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          gov="$GITHUB_WORKSPACE/gov-policy-src"
+          log="$RUNNER_TEMP/rename-focused-private.log"
+          trap 'rm -f "$log"' EXIT
+          cd private-product-src
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TARGET_TREE"
+          test "$(git rev-parse "origin/$BASE_REF")" = "$TARGET_BASE"
+          test "$(git merge-base HEAD "origin/$BASE_REF")" = "$TARGET_BASE"
+          test "$(git remote get-url origin)" = "https://github.com/$TARGET_REPO"
+          if test "$TARGET_ID" != S02; then
+            test "$(git -C "$gov" rev-parse HEAD)" = c24a28b6767fb31d916097cfc372be7add525afb
+          fi
+          echo "RENAME_EXACT_SOURCE_TREE_BASE=PASS;ID=$TARGET_ID"
+          run_gate() {
+            local label="$1"
+            shift
+            if "$@" > "$log" 2>&1; then
+              echo "$label=PASS;ID=$TARGET_ID"
+            else
+              echo "$label=FAIL;ID=$TARGET_ID"
+              return 1
+            fi
+          }
+          if test "$TARGET_ID" != A03; then
+            while IFS= read -r -d '' changed; do
+              case "$changed" in *.php) php -l "$changed" >> "$log" 2>&1 ;; esac
+            done < <(git diff --name-only -z "$TARGET_BASE" "$TARGET_SHA")
+            echo "RENAME_CHANGED_PHP_SYNTAX=PASS;ID=$TARGET_ID"
+          fi
+          if test "$TARGET_ID" != S02; then
+            run_gate RENAME_EXACT_ARCHITECTURE python3 -B .github/checks/architecture_gate.py --manifest .github/checks/code_architecture.json --gov-root "$gov" --git-root . --base-sha "$TARGET_BASE" --head-sha "$TARGET_SHA"
+          fi
+          case "$TARGET_ID" in
+            S02)
+              # Only distinct develop integration context; same approved runtime blob.
+              test "$(git rev-parse HEAD:update-core/php/src/GitHubClient.php)" = ba69abf09a71632f6951afd88b0891f1e51580fb
+              run_gate S02_STAGING_INTEGRATION php update-core/php/tests/run.php
+              ;;
+            A01)
+              run_gate A01_UPDATE_ROUTE php tests/unit/update_repository_rename_contract.php
+              run_gate A01_GOV_AUTHORITY python3 -B .github/checks/check_gov_doc_ci.py --project-root . --gov-root "$gov" --project-id P01 --profile web_existing --workflow .github/workflows/repository-health.yml --require-git
+              ;;
+            A03)
+              # Existing syntax and PHP contract already passed natively.
+              run_gate A03_SHARED_ARCH_REGRESSION python3 -B -m unittest discover -s "$gov/governance/agent" -p test_code_architecture_lint.py -q
+              run_gate A03_REPOSITORY_HEALTH python3 scripts/repository-health-gate.py
+              run_gate A03_MIGRATION_SOURCE_GATE python3 scripts/check-migrations.py
+              run_gate A03_CONTROL_PLANE_SOURCE python3 scripts/check_p04_control_plane_contract.py --phase auto
+              run_gate A03_CONTROL_PLANE_DENIAL python3 -m unittest discover -s tests/unit -p test_p04_control_plane_contract.py
+              ;;
+            A06)
+              run_gate A06_CURRENT_UPDATE_GATEWAY php tests/test_owner_next_release_gateway.php
+              run_gate A06_EXISTING_ASSET_INTEGRITY php tests/test_github_stable_asset_downloader.php
+              run_gate A06_EXISTING_CREDENTIAL_STORE php tests/test_owner_github_read_token.php
+              run_gate A06_EXISTING_CREDENTIAL_HTTP php tests/test_owner_github_token_transport.php
+              ;;
+            A07|A08)
+              export COMPOSER_NO_INTERACTION=1 COMPOSER_CACHE_DIR="$RUNNER_TEMP/rename-composer-cache"
+              run_gate RENAME_LOCKED_COMPOSER composer install --no-interaction --no-scripts --prefer-dist --no-progress
+              if test "$TARGET_ID" = A07; then
+                run_gate A07_FOCUSED_PHPUNIT php vendor/bin/phpunit --no-progress --do-not-cache-result --fail-on-skipped --fail-on-incomplete --fail-on-risky --fail-on-empty-test-suite tests/Unit/NewOfficialGitHubReleaseAssetTransferTest.php tests/Unit/NewOfficialPreviousFullReleaseVerifierTest.php tests/Unit/NewAtomicReleaseAssetStagerTest.php tests/Unit/ReleaseSourcePolicyTest.php tests/Unit/UpdateCredentialStoreTest.php
+              else
+                run_gate A08_FOCUSED_PHPUNIT php vendor/bin/phpunit --no-progress --do-not-cache-result --fail-on-skipped --fail-on-incomplete --fail-on-risky --fail-on-empty-test-suite tests/Unit/OfficialUpdateClientTest.php tests/Unit/OfficialUpdateIdentityTest.php
+              fi
+              ;;
+            *) exit 78 ;;
+          esac
+      - name: Erase transient private source, dependency cache and logs
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- private-product-src gov-policy-src "$RUNNER_TEMP/rename-composer-cache"
+          rm -f "$RUNNER_TEMP/rename-focused-private.log"
+          test ! -e private-product-src && test ! -e gov-policy-src
+          echo RENAME_TRANSIENT_PRIVATE_CLEANUP=PASS
+
   entry-regressions:
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.entry_check) ||
