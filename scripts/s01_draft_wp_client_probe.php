@@ -39,7 +39,7 @@ try {
         $actual=(string)wp_get_theme('vf-tools-theme')->get('Version');
         if ($actual!==$oldVersion) throw new RuntimeException('OLD_THEME_VERSION');
         $step='THEME_ORIGINAL_UPDATE_CLASSES';
-        $updateBase=$base.'/src/inc/update';
+        $updateBase=$base.'/inc/update';
         /* Load only the exact *issued* updater classes: never mutate the package,
            and avoid unrelated UI/bootstrap registrations in this read-only proof. */
         foreach ([
