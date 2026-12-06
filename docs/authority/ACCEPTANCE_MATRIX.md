@@ -1,4 +1,4 @@
-# core-free-runner-public · Current Acceptance Matrix
+# system-runner-public · Current Acceptance Matrix
 
 > Rebaseline：2026-08-19
 
