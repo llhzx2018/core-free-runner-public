@@ -17,8 +17,17 @@ from scripts.pages_contract import TARGETS, require
 D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
 D01_ROOT = {"index.html", "release.json", "robots.txt"}
 # W01's current issued template contract; future inventory changes require review.
-W01_FILES = {"index.html", "style.css", "app.js", "catalog.js", "routes.js",
-             "productPage.js", "_headers", "robots.txt", "catalog.json"}
+W01_BASE = {"index.html", "style.css", "app.js", "catalog.js", "_headers", "robots.txt", "catalog.json"}
+W01_FILES = W01_BASE | {"routes.js", "productPage.js"}
+W01_V5 = W01_FILES | {"d01-portal.css", "d01-islands.js", "d01-islands.css", "vue-license.txt",
+                      "applicationGuides.js", "serviceGuides.js", "wordpressGuides.js", "terminalGuides.js"}
+W01_VERSIONED = {"0.3.0": W01_BASE, "0.4.0": W01_FILES, "0.5.0": W01_V5}
+
+def w01_inventory(q):
+    names=W01_VERSIONED.get(q.get("version"))
+    require(names is not None, "W01_UNKNOWN_ISSUED_TEMPLATE")
+    return names
+
 SECRET = re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|"
                     rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[A-Z0-9]{16}")
 MAX_FILE = 25 * 1024 * 1024
@@ -68,7 +77,7 @@ def allowed_path(target, name):
     if target == "D01":
         return name in D01_ROOT or D01_ASSET.fullmatch(name) is not None
     if target == "W01":
-        return name in W01_FILES
+        return name in W01_V5
     return False
 
 
@@ -109,12 +118,14 @@ def checked_site(q, archive):
             and b"noindex" in files["index.html"] and b"nofollow" in files["index.html"],
             "D01_SITE_IDENTITY")
     else:
-        require(files.keys() == W01_FILES, "W01_ISSUED_INVENTORY")
+        require(files.keys() == w01_inventory(q), "W01_ISSUED_INVENTORY")
     return files
 
 
 def handoff_manifest(q, files):
     require(files and all(allowed_path(q["target"], name) for name in files), "HANDOFF_PATH")
+    if q["target"] == "W01":
+        require(files.keys() == w01_inventory(q), "W01_HANDOFF_INVENTORY")
     return {"target": q["target"], "source": q["source"], "tree": q["tree"],
             "asset": q["asset"], "site_sha256": q["sha256"],
             "files": {name: {"bytes": len(data), "sha256": digest(data)}

@@ -141,6 +141,16 @@ class PagesReadonlyTargetTest(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "CANONICAL_NOT_IN_PROVIDER_LIST"):
             deployment_inventory("D01", self.account, self.token, expected_id="other", opener=Transport(payload))
 
+    def test_provider_owner_marker_replay_is_denied(self):
+        marker="VF-S03-FIXED-OWNER-123"
+        payload={"success":True,"result":[{"id":"one","url":"https://abc.vf-ui.pages.dev",
+                 "deployment_trigger":{"metadata":{"commit_message":marker}}}],
+                 "result_info":{"page":1,"total_pages":1,"total_count":1}}
+        with self.assertRaisesRegex(Denied,"PROVIDER_OWNER_REQUEST_ALREADY_CONSUMED"):
+            deployment_inventory("D01",self.account,self.token,opener=Transport(payload),reject_marker=marker)
+        self.assertEqual(deployment_inventory("D01",self.account,self.token,opener=Transport(payload),
+                                             reject_marker="VF-S03-FIXED-OWNER-124"),1)
+
     def test_deployment_inventory_403_never_retried(self):
         transport = Transport({}, status=403)
         with self.assertRaisesRegex(Denied, "PROVIDER_HTTP_403"):

@@ -69,7 +69,7 @@ def _read_project(target, account, token, opener=None):
     return p
 
 
-def deployment_inventory(target, account, token, expected_id=None, allow_empty=False, opener=None):
+def deployment_inventory(target, account, token, expected_id=None, allow_empty=False, opener=None, reject_marker=None):
     slug = TARGETS.get(target)
     if not slug or not re.fullmatch(r"[0-9a-fA-F]{32}", account or "") or not token:
         raise Denied("FIXED_PROJECT_OR_CREDENTIAL_MISSING")
@@ -123,6 +123,10 @@ def deployment_inventory(target, account, token, expected_id=None, allow_empty=F
                 raise Denied("DEPLOYMENT_LIST_DRIFT")
             expected_total = total
         for row in rows:
+            if reject_marker is not None:
+                meta = (row.get("deployment_trigger") or {}).get("metadata") or {}
+                if meta.get("commit_message") == reject_marker:
+                    raise Denied("PROVIDER_OWNER_REQUEST_ALREADY_CONSUMED")
             identity = row.get("id")
             if not isinstance(identity, str) or identity in seen:
                 raise Denied("DEPLOYMENT_ID_DUPLICATE")

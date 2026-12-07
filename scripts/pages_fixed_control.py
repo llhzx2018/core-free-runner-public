@@ -1,0 +1,309 @@
+"""Fixed Pages control admission. Reuses existing release/staging/provider code.
+Main routes public numeric identifiers only; the tag independently verifies live evidence.
+No arbitrary refs, code, command or provider target. Adoption remains fail-closed.
+"""
+from datetime import datetime, timezone
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urlencode
+
+from scripts import pages_runtime as runtime
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, owner, require, parse_request
+
+TAG = "vf-pages-control-v1"
+REF = "refs/tags/" + TAG
+RULESET = "VF Pages production control lock v1"
+WORKFLOW = "pages-fixed-control.yml"
+PREFIX = "VF-S03-PAGES-FIXED-V1"
+BOT, BOT_ID = "github-actions[bot]", 41898282
+HEX = r"[0-9a-f]{40}"
+PR = 4764
+BASE = "repos/" + REPO
+
+def parse(body):
+    require(isinstance(body, str), "FIXED_REQUEST_SHAPE")
+    if body.startswith(PREFIX + " TARGET="):
+        match = re.fullmatch(r"(.+) PROBE=([1-9][0-9]{0,19})", body)
+        require(match is not None, "FIXED_PROBE_RUN_REQUIRED")
+        q = parse_request("VF-S03-PAGES-V1" + match[1][len(PREFIX):])
+        q["probe_run"] = int(match[2])
+        return "deploy", q
+    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
+    require(m is not None, "FIXED_REQUEST")
+    q = dict(zip(("target", "gov", "owning", "control"), m.groups()[1:]))
+    q.update(zip(("repository", "repository_id", "pages_project"), TARGETS[q["target"]]))
+    require(m[1] != "SYNC" or q["target"] == "W01", "HOURLY_TARGET")
+    return m[1].lower(), q
+
+def fresh(comment, now):
+    require(owner(comment.get("user")) and comment.get("author_association") == "OWNER", "OWNER_COMMENT")
+    require(type(comment.get("id")) is int and comment["id"] > 0, "COMMENT_ID")
+    require(comment.get("issue_url") == "https://api.github.com/" + BASE + "/issues/" + str(PR), "OWNER_REQUEST_PR")
+    require(isinstance(comment.get("created_at"), str) and comment["created_at"] == comment.get("updated_at"), "EDITED_OR_REVOKED")
+    try:
+        age = (now - datetime.fromisoformat(comment["created_at"].replace("Z","+00:00"))).total_seconds()
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError("STALE") from None
+    require(0 <= age <= 3600, "STALE")
+    return parse(comment.get("body"))
+
+def stable_ruleset(rule):
+    require(rule.get("name") == RULESET and rule.get("target") == "tag" and
+            rule.get("source_type") == "Repository" and rule.get("source") == REPO and
+            rule.get("enforcement") == "active", "FIXED_RULESET")
+    refs = rule.get("conditions", {}).get("ref_name", {})
+    require(refs.get("include") == [REF] and refs.get("exclude") == [], "FIXED_RULESET_SCOPE")
+    require({"creation","update","deletion"} <= {x.get("type") for x in rule.get("rules",[])}, "FIXED_RULESET_INCOMPLETE")
+    # Non-admin reads may omit bypass list. Independent Owner/API configuration
+    # proof and effective provider Environment tag-only restriction are mandatory.
+    if "bypass_actors" in rule:
+        require(rule["bypass_actors"] == [], "FIXED_RULESET_BYPASS")
+
+def control_identity(sha):
+    branch = runtime.gh(BASE + "/branches/main")
+    head = branch.get("commit", {}).get("sha")
+    require(isinstance(head,str) and re.fullmatch(HEX,head), "MAIN_IDENTITY")
+    runtime.require_branch(branch, head)
+    runtime.require_ancestor(REPO, sha, head)
+    tag = runtime.gh(BASE + "/git/ref/tags/" + TAG)
+    require(tag.get("ref") == REF and tag.get("object",{}).get("type") == "commit" and
+            tag["object"].get("sha") == sha, "FIXED_TAG_SOURCE")
+    commit = runtime.gh(BASE + "/git/commits/" + sha)
+    tree = commit.get("tree",{}).get("sha")
+    require(commit.get("sha") == sha and isinstance(tree,str) and re.fullmatch(HEX,tree), "FIXED_TAG_TREE")
+    rows = runtime.gh(BASE + "/rulesets?per_page=100")
+    require(isinstance(rows,list) and len(rows)<100, "RULESET_INVENTORY")
+    matches = [x for x in rows if x.get("name")==RULESET]
+    require(len(matches)==1 and type(matches[0].get("id")) is int, "FIXED_RULESET_MISSING")
+    stable_ruleset(runtime.gh(BASE + "/rulesets/" + str(matches[0]["id"])))
+    return tree
+
+def run_title(kind, target, comment):
+    return PREFIX + " " + kind + " " + target + " comment-" + str(comment)
+
+def router_title(comment):
+    return PREFIX + " router-" + str(comment)
+
+def run_identity(run, run_id, event, ref, title, actor, actor_id, control=None):
+    sha = run.get("head_sha")
+    require(type(run_id) is int and run_id>0 and run.get("id")==run_id and
+            run.get("repository",{}).get("id")==REPO_ID and run.get("event")==event and
+            run.get("head_branch")==ref and run.get("display_title")==title and run.get("run_attempt")==1 and
+            run.get("actor",{}).get("id")==actor_id and run.get("actor",{}).get("login")==actor and
+            run.get("triggering_actor",{}).get("id")==actor_id and run.get("triggering_actor",{}).get("login")==actor and
+            run.get("path","").split("@")[0]==".github/workflows/"+WORKFLOW and
+            isinstance(sha,str) and re.fullmatch(HEX,sha) and (control is None or sha==control), "FIXED_RUN_IDENTITY")
+
+def unique(rows, run_id, title):
+    require(type(rows.get("total_count")) is int and rows["total_count"]<=100 and
+            isinstance(rows.get("workflow_runs"),list), "FIXED_RUN_INVENTORY")
+    matched = [x for x in rows["workflow_runs"] if x.get("display_title")==title]
+    require(len(matched)==1 and matched[0].get("id")==run_id and matched[0].get("run_attempt")==1, "FIXED_REPLAY")
+
+def inventory(event, stamp):
+    return runtime.gh(BASE+"/actions/workflows/"+WORKFLOW+"/runs?"+
+                      urlencode({"event":event,"created":">="+stamp,"per_page":100}))
+
+def context(event, ref, actor):
+    e = os.environ
+    require(e.get("GITHUB_REPOSITORY")==REPO and e.get("GITHUB_REPOSITORY_ID")==str(REPO_ID) and
+            e.get("GITHUB_EVENT_NAME")==event and e.get("GITHUB_REF")==ref and
+            e.get("GITHUB_ACTOR")==actor and e.get("GITHUB_TRIGGERING_ACTOR")==actor and
+            e.get("GITHUB_RUN_ATTEMPT")=="1" and
+            e.get("GITHUB_WORKFLOW_REF")==REPO+"/.github/workflows/"+WORKFLOW+"@"+ref and
+            e.get("GITHUB_WORKFLOW_SHA")==e.get("GITHUB_SHA"), "FIXED_CONTEXT")
+    require(runtime.command("FIXED_LOCAL",["git","rev-parse","HEAD"]).decode().strip()==e["GITHUB_SHA"], "FIXED_LOCAL_SOURCE")
+    return e
+
+def live_comment(id):
+    require(type(id) is int and id>0,"COMMENT_ID")
+    c=runtime.gh(BASE+"/issues/comments/"+str(id))
+    require(c.get("id")==id,"COMMENT_ID")
+    kind,q=fresh(c,datetime.now(timezone.utc))
+    return c,kind,q
+
+def schedule_title(run):
+    return PREFIX+" hourly-router-"+str(run)
+
+def schedule_age(row,now):
+    stamp=row.get("created_at")
+    require(isinstance(stamp,str),"HOURLY_ROUTER_TIME")
+    try:
+        age=(now-datetime.fromisoformat(stamp.replace("Z","+00:00"))).total_seconds()
+    except (ValueError,TypeError,AttributeError):
+        raise ValueError("HOURLY_ROUTER_TIME") from None
+    require(0<=age<=3600,"HOURLY_STALE")
+    return stamp
+
+def dispatch_native(args):
+    p=__import__("subprocess").run(["gh","api","--method","POST",BASE+"/actions/workflows/"+WORKFLOW+"/dispatches","--input","-"],
+                                  input=json.dumps(args).encode(),stdout=__import__("subprocess").PIPE,
+                                  stderr=__import__("subprocess").PIPE,check=False)
+    require(p.returncode==0,"FIXED_DISPATCH_DENIED")
+    print("FIXED_NATIVE_DISPATCH=ACCEPTED;PROVIDER_WRITE=NO")
+
+def schedule_route():
+    e=context("schedule","refs/heads/main",OWNER)
+    # No provider or private credential in the scheduler. Activation marker is
+    # only a router hint; the immutable child rechecks private live authority.
+    if "S03_W01_HOURLY_ROUTER_ACTIVE=YES" not in (runtime.REPO_ROOT/"docs/authority/CURRENT.md").read_text().splitlines():
+        print("W01_HOURLY_ROUTER=INACTIVE")
+        return
+    event=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
+    require(event.get("schedule")=="23 * * * *","HOURLY_CRON")
+    run=int(e["GITHUB_RUN_ID"])
+    row=runtime.gh(BASE+"/actions/runs/"+str(run))
+    run_identity(row,run,"schedule","main",schedule_title(run),OWNER,OWNER_ID,e["GITHUB_SHA"])
+    schedule_age(row,datetime.now(timezone.utc))
+    tag=runtime.gh(BASE+"/git/ref/tags/"+TAG)
+    sha=tag.get("object",{}).get("sha")
+    require(isinstance(sha,str) and re.fullmatch(HEX,sha),"FIXED_TAG_SOURCE")
+    control_identity(sha)
+    dispatch_native({"ref":TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":"W01"}})
+
+def route():
+    e=context("issue_comment","refs/heads/main",OWNER)
+    event=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
+    issue=event.get("issue",{})
+    require(event.get("action")=="created" and owner(event.get("sender")) and issue.get("number")==PR and
+            issue.get("state")=="closed" and issue.get("pull_request"),"OWNER_EVENT")
+    comment=event.get("comment",{})
+    c,kind,q=live_comment(comment.get("id"))
+    require(owner(comment.get("user")) and all(c.get(k)==comment.get(k) for k in
+            ("id","body","created_at","updated_at","author_association","issue_url")),"LIVE_OWNER_DRIFT")
+    id=c["id"]; run=int(e["GITHUB_RUN_ID"])
+    router=runtime.gh(BASE+"/actions/runs/"+str(run))
+    run_identity(router,run,"issue_comment","main",router_title(id),OWNER,OWNER_ID,e["GITHUB_SHA"])
+    unique(inventory("issue_comment",c["created_at"]),run,router_title(id))
+    control_identity(q["control"])
+    # Child validates the independent live comment, run identity and protected tag
+    # itself. Neither router outputs nor uploaded scripts convey authorization.
+    args={"ref":TAG,"inputs":{"comment_id":str(id),"router_run":str(run),"kind":kind,"target":q["target"]}}
+    dispatch_native(args)
+
+def child():
+    e=context("workflow_dispatch",REF,BOT)
+    inputs=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text()).get("inputs",{})
+    require(set(inputs)=={"comment_id","router_run","kind","target"} and
+            isinstance(inputs["router_run"],str) and re.fullmatch(r"[1-9][0-9]{0,19}",inputs["router_run"]) and
+            isinstance(inputs["comment_id"],str) and re.fullmatch(r"0|[1-9][0-9]{0,19}",inputs["comment_id"]),
+            "FIXED_DISPATCH_INPUT")
+    id,router_id=int(inputs["comment_id"]),int(inputs["router_run"])
+    if id==0:
+        require(inputs["kind"]=="sync" and inputs["target"]=="W01","HOURLY_INPUT")
+        q={"target":"W01","control":e["GITHUB_SHA"],"fixed_schedule":router_id}
+        q.update(zip(("repository","repository_id","pages_project"),TARGETS["W01"]))
+        tree=control_identity(q["control"])
+        require(runtime.command("FIXED_LOCAL_TREE",["git","rev-parse","HEAD^{tree}"]).decode().strip()==tree,"FIXED_LOCAL_TREE")
+        router=runtime.gh(BASE+"/actions/runs/"+str(router_id))
+        run_identity(router,router_id,"schedule","main",schedule_title(router_id),OWNER,OWNER_ID)
+        runtime.require_ancestor(REPO,q["control"],router["head_sha"])
+        stamp=schedule_age(router,datetime.now(timezone.utc))
+        run=int(e["GITHUB_RUN_ID"]); title=PREFIX+" sync W01 schedule-"+str(router_id)
+        run_identity(runtime.gh(BASE+"/actions/runs/"+str(run)),run,"workflow_dispatch",TAG,title,BOT,BOT_ID,q["control"])
+        unique(inventory("workflow_dispatch",stamp),run,title)
+        return "sync",q,tree,id
+    c,kind,q=live_comment(id)
+    require(kind==inputs["kind"] and q["target"]==inputs["target"] and q["control"]==e["GITHUB_SHA"],"FIXED_REQUEST_BINDING")
+    tree=control_identity(q["control"])
+    require(runtime.command("FIXED_LOCAL_TREE",["git","rev-parse","HEAD^{tree}"]).decode().strip()==tree,"FIXED_LOCAL_TREE")
+    router=runtime.gh(BASE+"/actions/runs/"+str(router_id))
+    run_identity(router,router_id,"issue_comment","main",router_title(id),OWNER,OWNER_ID)
+    runtime.require_ancestor(REPO,q["control"],router["head_sha"])
+    unique(inventory("issue_comment",c["created_at"]),router_id,router_title(id))
+    run=int(e["GITHUB_RUN_ID"]); title=run_title(kind,q["target"],id)
+    run_identity(runtime.gh(BASE+"/actions/runs/"+str(run)),run,"workflow_dispatch",TAG,title,BOT,BOT_ID,q["control"])
+    unique(inventory("workflow_dispatch",c["created_at"]),run,title)
+    latest,mode,new=live_comment(id)
+    require((mode,new)==(kind,q) and all(latest.get(k)==c.get(k) for k in ("id","body","created_at","updated_at")),"LIVE_OWNER_REVOKED")
+    return kind,q,tree,id
+
+def require_probe(q):
+    id=q.get("probe_run")
+    require(type(id) is int and id>0,"FIXED_PROBE_RUN_ID")
+    row=runtime.gh(BASE+"/actions/runs/"+str(id))
+    m=re.fullmatch(PREFIX+" probe "+q["target"]+r" comment-([1-9][0-9]*)",row.get("display_title",""))
+    require(m is not None and row.get("status")=="completed" and row.get("conclusion")=="success","FIXED_PROBE_RESULT")
+    run_identity(row,id,"workflow_dispatch",TAG,row["display_title"],BOT,BOT_ID,q["control"])
+    jobs=runtime.gh(BASE+"/actions/runs/"+str(id)+"/attempts/1/jobs?per_page=100")
+    matched=[x for x in jobs.get("jobs",[]) if x.get("name")=="Fixed control provider GET-only" and x.get("conclusion")=="success"]
+    require(len(matched)==1 and all(any(s.get("name")==n and s.get("conclusion")=="success" for s in matched[0].get("steps",[]))
+                                for n in ("Recheck live fixed Owner request","Only GET fixed Pages project")),"FIXED_CONTROL_PROVIDER_GET_REQUIRED")
+    print("FIXED_CONTROL_PROVIDER_GET=PASS;RUN="+str(id))
+
+def intake():
+    kind,q,tree,id=child()
+    if kind=="deploy":
+        require_probe(q)
+    q.update({"fixed_tree":tree,"fixed_comment":id,"fixed_kind":kind})
+    runtime.ROOT.mkdir(mode=0o700,parents=False,exist_ok=True)
+    path=runtime.ROOT/"request.json"
+    if path.exists():
+        require(json.loads(path.read_text())==q,"FIXED_REQUEST_DRIFT")
+    else:
+        path.write_text(json.dumps(q,sort_keys=True));path.chmod(0o600)
+    for key in ("target","repository"):
+        runtime.put_output(key,q[key])
+    if kind=="deploy":
+        for key in ("source","tree","owning"):
+            runtime.put_output(key,q[key])
+    print("FIXED_OWNER_ADMISSION=PASS;MODE="+kind.upper())
+
+def private_authority():
+    q=runtime.request()
+    require(q.get("fixed_kind") in ("probe","deploy"),"PRIVATE_AUTHORITY_MODE")
+    require(runtime.current(runtime.GOV)==q["gov"] and runtime.current(q["repository"])==q["owning"],"FIXED_AUTHORITY_DRIFT")
+    marker="S03_FIXED_PAGES_CONTROL="+q["control"]+":"+q["fixed_tree"]
+    policy="projects/current/P09_VF_UI/02_CURRENT.md" if q["target"]=="D01" else "projects/current/P10_VF_App/02_CURRENT.md"
+    require(marker in runtime.text_file(runtime.GOV,policy,q["gov"]).splitlines(),"FIXED_GOV_ADOPTION_REQUIRED")
+    for path in ("docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"):
+        require(marker in runtime.text_file(q["repository"],path,q["owning"]).splitlines(),"FIXED_OWNING_ADOPTION_REQUIRED")
+    require(runtime.current(runtime.GOV)==q["gov"] and runtime.current(q["repository"])==q["owning"],"FIXED_AUTHORITY_ADVANCED")
+    if q["fixed_kind"]=="deploy":
+        runtime.recheck_authority()
+    print("FIXED_LIVE_AUTHORITY=PASS")
+
+def download():
+    private_authority()
+    runtime.prepare_download()
+
+def receipt():
+    q=runtime.request()
+    if q["fixed_kind"]=="sync":
+        from scripts.pages_fixed_hourly import authority
+        authority()
+    else:
+        require(q["fixed_kind"]=="deploy","FIXED_WRITE_AUTHORITY_MODE")
+        private_authority()
+    runtime.put_output("checked_at",str(int(datetime.now(timezone.utc).timestamp())))
+
+def require_fresh_receipt(stamp,now):
+    require(isinstance(stamp,str) and re.fullmatch(r"[1-9][0-9]{0,11}",stamp) is not None and
+            0<=now-int(stamp)<=600,"FIXED_WRITE_AUTHORITY_STALE")
+
+def recheck_before_write():
+    q=runtime.request()
+    kind,new,tree,id=child()
+    require({**new,"fixed_tree":tree,"fixed_comment":id,"fixed_kind":kind}==q,"FIXED_PREWRITE_REQUEST_DRIFT")
+    require_fresh_receipt(os.environ.get("AUTHORITY_CHECKED_AT"),int(datetime.now(timezone.utc).timestamp()))
+    print("FIXED_FINAL_LIVE_REQUEST_AND_AUTHORITY_RECEIPT=PASS")
+
+def deploy():
+    require(runtime.request().get("fixed_kind")=="deploy","FIXED_DEPLOY_MODE")
+    runtime.deploy(before_write=recheck_before_write)
+
+if __name__=="__main__":
+    try:
+        handlers={"route":route,"schedule-route":schedule_route,"intake":intake,"authority":private_authority,"receipt":receipt,"download":download,
+                  "deploy":deploy,"stage":lambda:runtime.prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
+                  "handoff":runtime.check_handoff,"public-bytes":runtime.public_bytes,
+                  "browser":lambda:runtime.browser_readback(Path(sys.argv[2]).resolve(strict=True))}
+        require(len(sys.argv)>=2 and sys.argv[1] in handlers,"FIXED_ACTION")
+        handlers[sys.argv[1]]()
+    except Exception as exc:
+        label=str(exc)
+        print("FIXED_PAGES_DENIED:"+(label if re.fullmatch(r"[A-Z0-9_]+",label) else type(exc).__name__))
+        sys.exit(1)

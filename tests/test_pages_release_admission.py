@@ -102,6 +102,7 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             archive, q = self.archive(Path(tmp), {name: b"fixture" for name in W01_FILES})
             q["target"] = "W01"
+            q["version"] = "0.4.0"
             self.assertEqual(set(checked_site(q, archive)), W01_FILES)
             with self.assertRaises(ValueError):
                 checked_site({**q, "target": "D01"}, archive)
