@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from scripts.pages_contract import OWNER, OWNER_ID, REPO, REPO_ID, owner, require
-from scripts.pages_runtime import require_branch
 
 TAG = "vf-pages-control-proof-v1"
 REF = "refs/tags/" + TAG
@@ -26,6 +25,15 @@ PREFIX = "VF-S03-TAG-PROOF-V1"
 HEX = r"[a-f0-9]{40}"
 BOT = "github-actions[bot]"
 BOT_ID = 41898282
+
+def require_branch(branch, sha):
+    protection = branch.get("protection") or {}
+    checks = protection.get("required_status_checks") or {}
+    require(branch.get("protected") is True and protection.get("enabled") is True and
+            branch.get("commit", {}).get("sha") == sha and checks.get("enforcement_level") == "everyone" and
+            "S03 Pages Security Required" in checks.get("contexts", []) and
+            any(x.get("context") == "S03 Pages Security Required" and x.get("app_id") == 15368
+                for x in checks.get("checks", [])), "REQUIRED_BRANCH_PROTECTION")
 
 def parse(body):
     m = re.fullmatch(rf"{PREFIX} ACTION=(create|prove) CONTROL=({HEX}) TREE=({HEX})", body or "")
@@ -143,7 +151,7 @@ def router(action):
     c = event.get("comment", {})
     require(type(c.get("id")) is int and c["id"] > 0, "COMMENT_ID")
     live = get(BASE + "/issues/comments/" + str(c["id"]))
-    require(all(live.get(k) == c.get(k) for k in ("id", "body", "created_at", "updated_at", "user", "issue_url", "author_association")), "LIVE_COMMENT_DRIFT")
+    require(owner(c.get("user")) and all(live.get(k) == c.get(k) for k in ("id", "body", "created_at", "updated_at", "issue_url", "author_association")), "LIVE_COMMENT_DRIFT")
     q = fresh(live, datetime.now(timezone.utc))
     require(q["action"] == action and e["GITHUB_SHA"] == q["control"], "ROUTER_REQUEST")
     require_branch(get(BASE + "/branches/main"), q["control"])
@@ -236,7 +244,8 @@ def child():
     exact_run(get(BASE + "/actions/runs/" + str(run_id)), run_id, q["control"],
               "workflow_dispatch", child_title(comment_id), BOT, BOT_ID, TAG)
     single_run(inventory("workflow_dispatch", live["created_at"]), run_id, child_title(comment_id))
-    require(get(BASE + "/issues/comments/" + str(comment_id)) == live, "REVOKED_OR_EDITED")
+    latest = get(BASE + "/issues/comments/" + str(comment_id))
+    require(fresh(latest, datetime.now(timezone.utc)) == q and all(latest.get(k) == live.get(k) for k in ("id", "body", "created_at", "updated_at")), "REVOKED_OR_EDITED")
     print("IMMUTABLE_TAG_OWNER_DISPATCH=PASS;PROVIDER_WRITE=NO")
 
 if __name__ == "__main__":
