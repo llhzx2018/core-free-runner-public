@@ -1,0 +1,137 @@
+"""Pages formal-release admission, intentionally free of Cloudflare capability.
+
+Only normal, merged-main formal releases are supported by this adapter.
+Historical source-equivalence exceptions require separate owning adoption.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import zipfile
+
+from scripts.check_pages_preflight import TARGETS, require
+
+D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
+D01_ROOT = {"index.html", "release.json", "robots.txt"}
+# W01's current issued template contract; future inventory changes require review.
+W01_FILES = {"index.html", "style.css", "app.js", "catalog.js", "routes.js",
+             "productPage.js", "_headers", "robots.txt", "catalog.json"}
+SECRET = re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|"
+                    rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[A-Z0-9]{16}")
+MAX_FILE = 25 * 1024 * 1024
+MAX_TOTAL = 100 * 1024 * 1024
+
+
+def verify_release(q, repo, tag, commit, release, pr):
+    expected_repo, expected_id, _ = TARGETS[q["target"]]
+    version, source = q["version"], q["source"]
+    require(repo.get("id") == expected_id and repo.get("full_name") == expected_repo
+            and repo.get("private") is True and repo.get("default_branch") == "main",
+            "OWNING_PRIVATE_IDENTITY")
+    # Lightweight tags only in this initial adapter; annotated tags fail closed.
+    require(tag.get("ref") == "refs/tags/v" + version and tag.get("object", {}).get("type") == "commit"
+            and tag["object"].get("sha") == source, "FORMAL_TAG_SOURCE")
+    require(commit.get("sha") == source and commit.get("tree", {}).get("sha") == q["tree"],
+            "FORMAL_SOURCE_TREE")
+    require(pr.get("number") == int(q["pr"]) and pr.get("merged") is True
+            and pr.get("merge_commit_sha") == source and pr.get("base", {}).get("ref") == "main"
+            and pr["base"].get("repo", {}).get("id") == expected_id, "MERGED_RELEASE_PR")
+    require(release.get("id") == int(q["release"]) and release.get("tag_name") == "v" + version
+            and release.get("target_commitish") == source and release.get("draft") is False
+            and release.get("prerelease") is False, "FORMAL_RELEASE")
+    name = ("vf-ui-site-v" if q["target"] == "D01" else "vf-app-site-v") + version + ".zip"
+    matches = [a for a in release.get("assets", []) if a.get("name") == name]
+    require(len(matches) == 1, "UNIQUE_SITE_ASSET")
+    asset = matches[0]
+    require(asset.get("id") == int(q["asset"]) and asset.get("state") == "uploaded"
+            and asset.get("size") == int(q["bytes"]) and asset.get("digest") == "sha256:" + q["sha256"],
+            "EXACT_SITE_ASSET")
+    return name
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def allowed_path(target, name):
+    if target == "D01":
+        return name in D01_ROOT or D01_ASSET.fullmatch(name) is not None
+    if target == "W01":
+        return name in W01_FILES
+    return False
+
+
+def checked_site(q, archive):
+    """Verify exact original ZIP and return in-memory static files only.
+    This is an additional handoff guard, not a replacement for owning validation.
+    Never expose the original private ZIP, registry or release provenance in artifacts.
+    """
+    path = Path(archive)
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size == int(q["bytes"])
+            and path.stat().st_size <= MAX_TOTAL, "SITE_BYTES")
+    require(digest(path.read_bytes()) == q["sha256"], "SITE_SHA256")
+    files, total = {}, 0
+    with zipfile.ZipFile(path) as z:
+        for item in z.infolist():
+            name = item.filename
+            mode = stat.S_IFMT(item.external_attr >> 16)
+            require(name == item.orig_filename and name not in files and not item.is_dir()
+                    and mode in (0, stat.S_IFREG) and not (item.flag_bits & 1)
+                    and allowed_path(q["target"], name)
+                    and not re.search(r"registry|secret|credential|private[-_]key", name, re.I)
+                    and not any(part in ("", ".", "..") for part in name.split("/"))
+                    and not PurePosixPath(name).is_absolute(), "SITE_PUBLIC_PATH")
+            total += item.file_size
+            require(item.file_size <= MAX_FILE and total <= MAX_TOTAL, "SITE_SIZE_LIMIT")
+            data = z.read(item)
+            require(len(data) == item.file_size and not SECRET.search(data), "SITE_CONTENT_DENIED")
+            files[name] = data
+    if q["target"] == "D01":
+        require(D01_ROOT <= files.keys() and any(n.endswith(".js") for n in files)
+                and any(n.endswith(".css") for n in files), "SITE_INVENTORY")
+        identity = json.loads(files["release.json"])
+        require(all(identity.get(k) == v for k, v in {
+            "version": q["version"], "tag": "v" + q["version"], "source_commit": q["source"],
+            "source_tree": q["tree"], "distribution_status": "formal-eligible",
+            "artifact_role": "compiled-static-showcase", "private_site": True,
+        }.items()) and b"Disallow: /" in files["robots.txt"]
+            and b"noindex" in files["index.html"] and b"nofollow" in files["index.html"],
+            "D01_SITE_IDENTITY")
+    else:
+        require(files.keys() == W01_FILES, "W01_ISSUED_INVENTORY")
+    return files
+
+
+def handoff_manifest(q, files):
+    require(files and all(allowed_path(q["target"], name) for name in files), "HANDOFF_PATH")
+    return {"target": q["target"], "source": q["source"], "tree": q["tree"],
+            "asset": q["asset"], "site_sha256": q["sha256"],
+            "files": {name: {"bytes": len(data), "sha256": digest(data)}
+                      for name, data in sorted(files.items())}}
+
+
+def verify_handoff(q, root, manifest, expected_digest):
+    """Rehash actual staged files, never execute uploaded content."""
+    root = Path(root)
+    require(root.is_dir() and not root.is_symlink(), "HANDOFF_ROOT")
+    require(digest(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+            == expected_digest, "HANDOFF_MANIFEST_HASH")
+    files, total = {}, 0
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        require(not path.is_symlink(), "HANDOFF_SYMLINK")
+        if path.is_dir():
+            require(q["target"] == "D01" and name == "assets", "HANDOFF_DIRECTORY")
+            continue
+        require(path.is_file() and allowed_path(q["target"], name), "HANDOFF_PATH")
+        size = path.stat().st_size
+        total += size
+        require(size <= MAX_FILE and total <= MAX_TOTAL, "HANDOFF_SIZE")
+        data = path.read_bytes()
+        require(not SECRET.search(data), "HANDOFF_CONTENT_DENIED")
+        files[name] = data
+    require(handoff_manifest(q, files) == manifest, "HANDOFF_BYTES")
+    return len(files)
