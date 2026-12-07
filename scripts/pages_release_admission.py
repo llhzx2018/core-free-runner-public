@@ -12,7 +12,7 @@ import re
 import stat
 import zipfile
 
-from scripts.pages_contract import TARGETS, require
+from scripts.pages_contract import TARGETS, require, verified_repository
 
 D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
 D01_ROOT = {"index.html", "release.json", "robots.txt"}
@@ -36,11 +36,8 @@ MAX_TOTAL = 100 * 1024 * 1024
 
 def verify_release_metadata(q, repo, tag, commit, release):
     """Independent byte-proof metadata only, not complete production admission."""
-    expected_repo, expected_id, _ = TARGETS[q["target"]]
     version, source = q["version"], q["source"]
-    require(repo.get("id") == expected_id and repo.get("full_name") == expected_repo
-            and repo.get("private") is True and repo.get("default_branch") == "main",
-            "OWNING_PRIVATE_IDENTITY")
+    verified_repository(q["target"], repo)
     # Lightweight tags only in this initial adapter; annotated tags fail closed.
     require(tag.get("ref") == "refs/tags/v" + version and tag.get("object", {}).get("type") == "commit"
             and tag["object"].get("sha") == source, "FORMAL_TAG_SOURCE")

@@ -41,6 +41,21 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
             with self.subTest(key=key, patch=patch), self.assertRaises(ValueError):
                 self.identity(**{key: {**getattr(self, key), **patch}})
 
+    def test_web01_rename_preserves_issued_identity_and_pr_gate(self):
+        self.q["target"] = "W01"
+        self.repo["id"] = 1482052934
+        self.pr["base"]["repo"]["id"] = 1482052934
+        self.release["assets"][0]["name"] = "vf-app-site-v0.8.4.zip"
+        for name in ("llhzx2018/site-products", "llhzx2018/site-web"):
+            self.repo["full_name"] = name
+            self.assertEqual(self.identity(), "vf-app-site-v0.8.4.zip")
+            with self.assertRaises(ValueError):
+                self.identity(pr={**self.pr,"merged":False})
+        with self.assertRaises(ValueError):
+            self.identity(repo={**self.repo,"full_name":"other/site-web"})
+        with self.assertRaises(ValueError):
+            self.identity(repo={**self.repo,"id":1})
+
     def test_duplicate_or_wrong_asset(self):
         for patch in ({"id": 1}, {"size": 1}, {"digest": "sha256:"+"d"*64}, {"state": "new"}):
             r = copy.deepcopy(self.release)

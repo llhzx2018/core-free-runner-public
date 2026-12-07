@@ -13,9 +13,9 @@ from urllib.parse import urlencode
 from scripts import pages_runtime as runtime
 from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, owner, require, parse_request
 
-TAG = "vf-pages-control-v2"
+TAG = "vf-pages-control-v3"
 REF = "refs/tags/" + TAG
-RULESET = "VF Pages production control lock v2"
+RULESET = "VF Pages production control lock v3"
 WORKFLOW = "pages-fixed-control.yml"
 PREFIX = "VF-S03-PAGES-FIXED-V1"
 BOT, BOT_ID = "github-actions[bot]", 41898282
@@ -363,6 +363,7 @@ def private_authority():
 def download():
     private_authority()
     runtime.prepare_download()
+    runtime.put_output("repository", runtime.canonical_repository(runtime.request()["repository"]))
 
 def receipt():
     q=runtime.request()
