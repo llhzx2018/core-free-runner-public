@@ -1,0 +1,66 @@
+import unittest
+from datetime import datetime,timezone,timedelta
+from pathlib import Path
+from scripts.pages_fixed_control import *
+from scripts.check_pages_preflight import inspect_workflow, StrictLoader
+import yaml
+SHA="a"*40
+NOW=datetime(2026,12,7,8,0,tzinfo=timezone.utc)
+def comment():
+    stamp=(NOW-timedelta(seconds=1)).isoformat()
+    return {"id":123,"body":f"{PREFIX} ADMIT TARGET=D01 GOV={SHA} OWNING={SHA} CONTROL={SHA}",
+            "user":{"login":OWNER,"id":OWNER_ID},"author_association":"OWNER",
+            "issue_url":"https://api.github.com/"+BASE+"/issues/4764","created_at":stamp,"updated_at":stamp}
+def rule():
+    return {"name":RULESET,"target":"tag","source_type":"Repository","source":REPO,
+            "enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":[REF],"exclude":[]}},
+            "rules":[{"type":k} for k in ("creation","update","deletion")]}
+class FixedControlTest(unittest.TestCase):
+    def test_live_owner_binding_and_stale_revoked(self):
+        self.assertEqual(fresh(comment(),NOW)[0],"admit")
+        for patch in ({"user":{"login":OWNER,"id":1}},{"updated_at":NOW.isoformat()},
+                      {"issue_url":"https://api.github.com/"+BASE+"/issues/1"},{"author_association":"MEMBER"}):
+            with self.subTest(patch=patch),self.assertRaises(ValueError):
+                fresh({**comment(),**patch},NOW)
+        for sec in (-1,3601):
+            c=comment();c["created_at"]=c["updated_at"]=(NOW-timedelta(seconds=sec)).isoformat()
+            with self.assertRaises(ValueError):fresh(c,NOW)
+        for tail in (" "," REF=main"," EXTRA=x"):
+            with self.assertRaises(ValueError):parse(comment()["body"]+tail)
+    def test_tag_rules(self):
+        stable_ruleset(rule())
+        for patch in ({"enforcement":"disabled"},{"bypass_actors":[{"actor_id":1}]},
+                      {"conditions":{"ref_name":{"include":["refs/tags/*"],"exclude":[]}}},
+                      {"rules":[{"type":"creation"}]}):
+            with self.assertRaises(ValueError):stable_ruleset({**rule(),**patch})
+    def test_distinct_router_head_and_replay(self):
+        title=router_title(123)
+        row={"id":5,"head_sha":"c"*40,"repository":{"id":REPO_ID},"head_branch":"main",
+             "event":"issue_comment","display_title":title,"run_attempt":1,
+             "actor":{"login":OWNER,"id":OWNER_ID},"triggering_actor":{"login":OWNER,"id":OWNER_ID},
+             "path":".github/workflows/"+WORKFLOW}
+        run_identity(row,5,"issue_comment","main",title,OWNER,OWNER_ID)
+        unique({"total_count":1,"workflow_runs":[row]},5,title)
+        for patch in ({"run_attempt":2},{"head_branch":TAG},{"actor":{"id":1}},{"display_title":"wrong"}):
+            with self.assertRaises(ValueError):run_identity({**row,**patch},5,"issue_comment","main",title,OWNER,OWNER_ID)
+        for rows in ([],[row,{**row,"id":6}],[{**row,"run_attempt":2}]):
+            with self.assertRaises(ValueError):unique({"total_count":len(rows),"workflow_runs":rows},5,title)
+    def test_actual_workflow_isolation(self):
+        p=Path(__file__).resolve().parents[1]/".github/workflows"/WORKFLOW
+        data=yaml.load(p.read_text(),Loader=StrictLoader)
+        self.assertEqual(set(data["on"]),{"issue_comment","workflow_dispatch"})
+        self.assertEqual(inspect_workflow(p)["failures"],[])
+        for name,job in data["jobs"].items():
+            raw=str(job)
+            if name in ("deploy","readonly"):
+                self.assertEqual(job["environment"],"cloudflare-pages-production")
+                self.assertIn(REF,job["if"])
+                self.assertNotIn("VF_PRIVATE_READ_TOKEN",raw)
+            else:
+                self.assertNotIn("environment",job)
+                self.assertNotIn("CLOUDFLARE_",raw)
+            self.assertNotIn("contents: write",raw)
+        self.assertEqual(data["jobs"]["router"]["permissions"]["actions"],"write")
+        self.assertNotIn("secrets.",str(data["jobs"]["router"]))
+        self.assertEqual(data["jobs"]["prepare"]["needs"],"admission")
+        self.assertEqual(data["jobs"]["readonly"]["needs"],"admission")

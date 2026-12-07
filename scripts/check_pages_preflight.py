@@ -16,7 +16,8 @@ RESERVED = ("cloudflare-pages-production", "cloudflare_account_id", "cloudflare_
 # Exact reviewed dedicated workflow Git blobs. Candidate lint is not independent
 # merge review; protected Environment Owner review remains the independent barrier.
 DEDICATED = {"pages-owner-deploy.yml": "9a0f11e40913a0f3814bfd247f7a765cd3be2e4e",
-             "pages-readonly-probe.yml": "78b39a5d06f3d2e68ced28e9d8913e19dd67b1bd"}
+             "pages-readonly-probe.yml": "78b39a5d06f3d2e68ced28e9d8913e19dd67b1bd",
+             "pages-fixed-control.yml": "21804a22b797e61a4fea0c81fbd257121fb5a098"}
 # Support direct execution by existing CI as well as module imports.
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
