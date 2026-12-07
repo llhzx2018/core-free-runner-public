@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -290,6 +291,29 @@ def verify_infra_authority(authority: dict) -> list[str]:
     return failures
 
 
+# Candidate-only, independently reviewed non-production Tag protection proof.
+# Do not generalize to a deployment, release, main write, or arbitrary ref.
+# Remove this temporary permission exception after the actual proof is closed.
+TAG_PROOF_BLOBS = {
+    ".github/workflows/pages-tag-proof.yml": "25f121f2e6a95abe6d403e6cee5d5e0f4175f2f0",
+    "scripts/pages_tag_control.py": "9e15ef71adbfd56d4b0e90b769ac06d22fe31355",
+    "scripts/pages_contract.py": "90759e06a5c3e760e5f5bc26a4d2524cefc79cec",
+}
+
+def exact_nonproduction_tag_proof(root: Path, path: Path) -> bool:
+    if path.name != "pages-tag-proof.yml":
+        return False
+    for relative, expected in TAG_PROOF_BLOBS.items():
+        candidate = root / relative
+        if not candidate.is_file() or candidate.is_symlink():
+            return False
+        data = candidate.read_bytes()
+        actual = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        if actual != expected:
+            return False
+    return True
+
+
 def verify_local_workflows(root: Path) -> list[str]:
     failures: list[str] = []
     workflow_root = root / ".github" / "workflows"
@@ -299,7 +323,7 @@ def verify_local_workflows(root: Path) -> list[str]:
 
     for path in workflows:
         text = path.read_text(encoding="utf-8")
-        if re.search(r"(?mi)^\s*contents:\s*write\s*$", text):
+        if re.search(r"(?mi)^\s*contents:\s*write\s*$", text) and not exact_nonproduction_tag_proof(root, path):
             failures.append(_failure("CURRENT_WORKFLOW_CONTENTS_WRITE", path.name))
         if re.search(r"(?mi)\bgit\s+push\b", text):
             failures.append(_failure("CURRENT_WORKFLOW_DIRECT_GIT_PUSH", path.name))
