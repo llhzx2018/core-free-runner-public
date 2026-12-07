@@ -25,7 +25,8 @@ MAX_FILE = 25 * 1024 * 1024
 MAX_TOTAL = 100 * 1024 * 1024
 
 
-def verify_release(q, repo, tag, commit, release, pr):
+def verify_release_metadata(q, repo, tag, commit, release):
+    """Independent byte-proof metadata only, not complete production admission."""
     expected_repo, expected_id, _ = TARGETS[q["target"]]
     version, source = q["version"], q["source"]
     require(repo.get("id") == expected_id and repo.get("full_name") == expected_repo
@@ -36,9 +37,6 @@ def verify_release(q, repo, tag, commit, release, pr):
             and tag["object"].get("sha") == source, "FORMAL_TAG_SOURCE")
     require(commit.get("sha") == source and commit.get("tree", {}).get("sha") == q["tree"],
             "FORMAL_SOURCE_TREE")
-    require(pr.get("number") == int(q["pr"]) and pr.get("merged") is True
-            and pr.get("merge_commit_sha") == source and pr.get("base", {}).get("ref") == "main"
-            and pr["base"].get("repo", {}).get("id") == expected_id, "MERGED_RELEASE_PR")
     require(release.get("id") == int(q["release"]) and release.get("tag_name") == "v" + version
             and release.get("target_commitish") == source and release.get("draft") is False
             and release.get("prerelease") is False, "FORMAL_RELEASE")
@@ -49,6 +47,16 @@ def verify_release(q, repo, tag, commit, release, pr):
     require(asset.get("id") == int(q["asset"]) and asset.get("state") == "uploaded"
             and asset.get("size") == int(q["bytes"]) and asset.get("digest") == "sha256:" + q["sha256"],
             "EXACT_SITE_ASSET")
+    return name
+
+
+def verify_release(q, repo, tag, commit, release, pr):
+    name = verify_release_metadata(q, repo, tag, commit, release)
+    _, expected_id, _ = TARGETS[q["target"]]
+    source = q["source"]
+    require(pr.get("number") == int(q["pr"]) and pr.get("merged") is True
+            and pr.get("merge_commit_sha") == source and pr.get("base", {}).get("ref") == "main"
+            and pr["base"].get("repo", {}).get("id") == expected_id, "MERGED_RELEASE_PR")
     return name
 
 

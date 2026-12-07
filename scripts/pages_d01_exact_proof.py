@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from scripts.pages_release_admission import checked_site, handoff_manifest, verify_handoff, verify_release, digest
+from scripts.pages_release_admission import checked_site, handoff_manifest, verify_handoff, verify_release_metadata, digest
 
 Q = dict(target="D01", version="0.8.4", source="06bc93750e8e593f5545c822bd2b98a150bd7a65",
          tree="ff7f107739430c557ece48fb27d76126ee6c4013", release="471795722", asset="843790773",
@@ -39,9 +39,12 @@ def download():
     release.mkdir(mode=0o700)
     base = "repos/" + REPO
     q = Q
-    verify_release(q, gh_json("REPO", base), gh_json("TAG", base + "/git/ref/tags/v" + q["version"]),
+    verify_release_metadata(q, gh_json("REPO", base), gh_json("TAG", base + "/git/ref/tags/v" + q["version"]),
                    gh_json("SOURCE", base + "/git/commits/" + q["source"]),
-                   gh_json("RELEASE", base + "/releases/tags/v" + q["version"]), gh_json("PR", base + "/pulls/" + q["pr"]))
+                   gh_json("RELEASE", base + "/releases/tags/v" + q["version"]))
+    # Separate byte-proof surface only. The previous PR endpoint 403 is terminal;
+    # no alternate route, retry or substitution for full production admission.
+    print("PRODUCTION_PR_GATE=BLOCKED_HTTP_403;BYTE_PROOF_ONLY=YES")
     cmp = gh_json("ANCESTRY", base + "/compare/" + q["source"] + "...main")
     if cmp.get("status") not in ("ahead", "identical") or cmp.get("merge_base_commit", {}).get("sha") != q["source"]:
         raise ValueError("SOURCE_NOT_MAIN_ANCESTOR")
