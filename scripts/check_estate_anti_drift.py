@@ -350,6 +350,19 @@ def verify_live(token: str) -> list[str]:
         return failures
     try:
         actual, source = read_agent_route(token, verify_private_route=True)
+    except ValueError as exc:
+        safe_codes = {
+            "UPDATE_CANONICAL_ROUTE", "UPDATE_PRIVATE_IDENTITY",
+            "PUBLIC_RUNNER_CANONICAL_ROUTE", "PUBLIC_RUNNER_ROUTE_DRIFT", "PUBLIC_RUNNER_PUBLIC_IDENTITY",
+            "PRIVATE_RUNNER_CANONICAL_ROUTE", "PRIVATE_RUNNER_ROUTE_DRIFT", "PRIVATE_RUNNER_PRIVATE_IDENTITY",
+            "PRIVATE_RUNNER_SOURCE_IDENTITY", "PRIVATE_RUNNER_CURRENT_UNREADABLE",
+            "AGENT_CANONICAL_ROUTE", "AGENT_REGISTRY_DRIFT", "AGENT_PRIVATE_IDENTITY",
+            "AGENT_SOURCE_OR_GOV_DRIFT", "GOV_SOURCE_IDENTITY", "GOV_FILE_ENCODING",
+        }
+        code = str(exc)
+        return [_failure("LIVE_CANONICAL_ROUTE_READ", code if code in safe_codes else "ValueError")]
+    except urllib.error.HTTPError as exc:
+        return [_failure("LIVE_CANONICAL_ROUTE_HTTP", str(exc.code))]
     except Exception as exc:
         return [_failure("LIVE_CANONICAL_ROUTE_READ", type(exc).__name__)]
     print("UPDATE_CANONICAL_PRIVATE_IDENTITY=PASS")
