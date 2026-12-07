@@ -162,7 +162,94 @@ def schedule_route():
     sha=tag.get("object",{}).get("sha")
     require(isinstance(sha,str) and re.fullmatch(HEX,sha),"FIXED_TAG_SOURCE")
     control_identity(sha)
+    no_active_writer()
     dispatch_native({"ref":TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":"W01"}})
+
+# Queue operations cannot access private or provider credentials.
+LEGACY_PROBE = ".github/workflows/pages-readonly-probe.yml"
+LEGACY_DEPLOY = ".github/workflows/pages-owner-deploy.yml"
+FIXED_WORKFLOW = ".github/workflows/" + WORKFLOW
+QUEUE_PREFIX = "VF-S03-PAGES-QUEUE-V1"
+
+def queue_candidate(run, jobs, comment, main, now):
+    # Only legacy GET-only waiting jobs which cannot pass exact-main admission,
+    # or nonmatching queued legacy deployment events with no started jobs.
+    if not (run.get("repository",{}).get("id")==REPO_ID and run.get("event")=="issue_comment"
+            and run.get("head_branch")=="main" and run.get("run_attempt")==1
+            and owner(run.get("actor")) and owner(run.get("triggering_actor"))
+            and type(run.get("id")) is int and run["id"]>0):
+        return False
+    title=run.get("display_title","")
+    path=run.get("path","").split("@")[0]
+    if not (owner(comment.get("user")) and comment.get("author_association")=="OWNER"
+            and comment.get("issue_url")=="https://api.github.com/"+BASE+"/issues/"+str(PR)
+            and type(comment.get("id")) is int):
+        return False
+    if path==LEGACY_PROBE:
+        m=re.fullmatch(r"VF-S03-PAGES-READONLY-V1 (D01|W01) comment-([1-9][0-9]*)",title)
+        if not m or int(m[2])!=comment["id"] or run.get("status")!="waiting" or len(jobs)!=1:
+            return False
+        j=jobs[0]
+        if j.get("name")!="S03 Cloudflare GET-only" or j.get("status")!="waiting" or j.get("steps"):
+            return False
+        try:
+            q=runtime.parse_probe(comment["body"])
+            age=(now-datetime.fromisoformat(comment["created_at"].replace("Z","+00:00"))).total_seconds()
+        except (ValueError,TypeError,KeyError,AttributeError):
+            return False
+        return q["target"]==m[1] and q["control"]==run.get("head_sha") and (q["control"]!=main or age>3600 or comment.get("created_at")!=comment.get("updated_at"))
+    if path==LEGACY_DEPLOY:
+        return (title=="VF-S03-PAGES-V1 comment-"+str(comment["id"])
+                and run.get("status") in ("queued","pending","requested") and not jobs
+                and isinstance(comment.get("body"),str)
+                and not comment["body"].startswith("VF-S03-PAGES-V1 "))
+    return False
+
+def queue_cleanup(id):
+    e=context("issue_comment","refs/heads/main",OWNER)
+    event=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
+    issue,c=event.get("issue",{}),event.get("comment",{})
+    require(event.get("action")=="created" and owner(event.get("sender")) and issue.get("number")==PR
+            and issue.get("state")=="closed" and issue.get("pull_request"),"QUEUE_EVENT")
+    live=runtime.gh(BASE+"/issues/comments/"+str(c.get("id")))
+    require(owner(c.get("user")) and owner(live.get("user")) and live.get("author_association")=="OWNER"
+            and live.get("issue_url")=="https://api.github.com/"+BASE+"/issues/"+str(PR)
+            and all(c.get(k)==live.get(k) for k in ("id","body","created_at","updated_at"))
+            and live.get("created_at")==live.get("updated_at") and
+            live.get("body")==QUEUE_PREFIX+" CANCEL="+str(id)+" CONTROL="+e["GITHUB_SHA"],"QUEUE_OWNER")
+    require(0<=(datetime.now(timezone.utc)-datetime.fromisoformat(live["created_at"].replace("Z","+00:00"))).total_seconds()<=3600,"QUEUE_STALE")
+    branch=runtime.gh(BASE+"/branches/main")
+    runtime.require_branch(branch,e["GITHUB_SHA"])
+    row=runtime.gh(BASE+"/actions/runs/"+str(id))
+    require(row.get("id")==id,"QUEUE_RUN_ID")
+    m=re.search(r" comment-([1-9][0-9]*)$",row.get("display_title",""))
+    require(m is not None,"QUEUE_TITLE")
+    comment=runtime.gh(BASE+"/issues/comments/"+m[1])
+    jobs=runtime.gh(BASE+"/actions/runs/"+str(id)+"/attempts/1/jobs?per_page=100")
+    require(jobs.get("total_count")==len(jobs.get("jobs",[]))<=100,"QUEUE_JOB_INVENTORY")
+    require(queue_candidate(row,jobs["jobs"],comment,e["GITHUB_SHA"],datetime.now(timezone.utc)),"QUEUE_NOT_SAFE_TO_CANCEL")
+    again=runtime.gh(BASE+"/actions/runs/"+str(id))
+    require(again==row,"QUEUE_STATE_CHANGED")
+    runtime.command("QUEUE_CANCEL",["gh","api","--method","POST",BASE+"/actions/runs/"+str(id)+"/cancel"])
+    print("QUEUE_EXACT_CANCEL_ACCEPTED;RUN="+str(id)+";PROVIDER_WRITE=NO")
+
+def no_active_writer():
+    # Do not dispatch a second writing run into GitHub's single pending slot.
+    # Valid production requests remain serialized; a busy request fails closed.
+    for workflow in ("pages-owner-deploy.yml",WORKFLOW):
+        for state in ("queued","pending","requested","waiting","in_progress"):
+            rows=runtime.gh(BASE+"/actions/workflows/"+workflow+"/runs?"+urlencode({"status":state,"per_page":100}))
+            require(type(rows.get("total_count")) is int and rows["total_count"]==len(rows.get("workflow_runs",[]))<=100,"WRITER_INVENTORY")
+            for row in rows["workflow_runs"]:
+                if workflow==WORKFLOW:
+                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01) comment-|sync W01 (?:comment-|schedule-))[1-9][0-9]*",row.get("display_title","")):
+                        raise ValueError("PRODUCTION_WRITER_BUSY")
+                elif row.get("event")=="issue_comment":
+                    title=re.fullmatch(r"VF-S03-PAGES-V1 comment-([1-9][0-9]*)",row.get("display_title",""))
+                    if title:
+                        c=runtime.gh(BASE+"/issues/comments/"+title[1])
+                        if isinstance(c.get("body"),str) and c["body"].startswith("VF-S03-PAGES-V1 "):
+                            raise ValueError("PRODUCTION_WRITER_BUSY")
 
 def route():
     e=context("issue_comment","refs/heads/main",OWNER)
@@ -171,6 +258,11 @@ def route():
     require(event.get("action")=="created" and owner(event.get("sender")) and issue.get("number")==PR and
             issue.get("state")=="closed" and issue.get("pull_request"),"OWNER_EVENT")
     comment=event.get("comment",{})
+    match=re.fullmatch(QUEUE_PREFIX+r" CANCEL=([1-9][0-9]{0,19}) CONTROL=("+HEX+r")",comment.get("body",""))
+    if match:
+        require(match[2]==e["GITHUB_SHA"],"QUEUE_CONTROL")
+        queue_cleanup(int(match[1]))
+        return
     c,kind,q=live_comment(comment.get("id"))
     require(owner(comment.get("user")) and all(c.get(k)==comment.get(k) for k in
             ("id","body","created_at","updated_at","author_association","issue_url")),"LIVE_OWNER_DRIFT")
@@ -182,6 +274,8 @@ def route():
     # Child validates the independent live comment, run identity and protected tag
     # itself. Neither router outputs nor uploaded scripts convey authorization.
     args={"ref":TAG,"inputs":{"comment_id":str(id),"router_run":str(run),"kind":kind,"target":q["target"]}}
+    if kind in ("deploy","sync"):
+        no_active_writer()
     dispatch_native(args)
 
 def child():
