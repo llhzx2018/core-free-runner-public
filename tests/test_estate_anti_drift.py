@@ -20,7 +20,7 @@ def _registry() -> dict:
             {"repository": "llhzx2018/vf-start", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
             {"repository": "llhzx2018/vf-forge", "source_class": "VF_OWNED", "lifecycle": "HISTORICAL", "route_status": "NON_AUTHORITY"},
             {"repository": "llhzx2018/core-agent", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
-            {"repository": "llhzx2018/core-updates", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
+            {"repository": "llhzx2018/system-updates", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
             {"repository": "llhzx2018/core-free-runner-public", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
             {"repository": "llhzx2018/core-free-runner-private", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
             {"repository": "llhzx2018/gov-doc", "source_class": "VF_OWNED", "lifecycle": "ACTIVE", "route_status": "CURRENT_ROUTE"},
@@ -126,6 +126,23 @@ class EstateAntiDriftTests(unittest.TestCase):
             self.assertIn("PUBLIC_RUNNER_CANONICAL_ROUTE", MODULE.verify_registry(registry))
             with self.assertRaises(ValueError):
                 MODULE.public_runner_repository(current,registry,authority)
+
+    def test_update_current_route_and_immutable_repository_id(self):
+        registry = _registry()
+        current = "## 7. Infrastructure Router\nUPDATE = llhzx2018/system-updates\n## 8. Other"
+        meta = {"full_name": "llhzx2018/system-updates", "id": 1334867234,
+                "private": True, "default_branch": "main"}
+        MODULE.verify_update_identity(current, registry, meta)
+        for patch in ({"id": 1}, {"full_name": "llhzx2018/core-updates"},
+                      {"private": False}, {"default_branch": "develop"}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                MODULE.verify_update_identity(current, registry, {**meta, **patch})
+        with self.assertRaises(ValueError):
+            MODULE.verify_update_identity(current.replace("system-updates", "core-updates"), registry, meta)
+        row = next(r for r in registry["repositories"] if r["repository"] == "llhzx2018/system-updates")
+        registry["repositories"].append({**row, "repository": "llhzx2018/core-updates"})
+        with self.assertRaises(ValueError):
+            MODULE.verify_update_identity(current, registry, meta)
 
     def test_current_authority_invariants_pass(self):
         self.assertEqual(MODULE.verify_registry(_registry()), [])
