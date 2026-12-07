@@ -3,6 +3,7 @@ This is a one-case non-production evidence entry, never a deploy request.
 """
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -16,8 +17,20 @@ REPO = "llhzx2018/dev-ui"
 STAGE = Path(os.environ["RUNNER_TEMP"]) / "s03-pages-d01-proof"
 
 
-def gh_json(path):
-    return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.DEVNULL))
+def gh_call(label, args):
+    result = subprocess.run(["gh", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        err = result.stderr.decode("utf-8", errors="replace")
+        status = re.search(r"\bHTTP\s+(\d{3})\b", err)
+        print("PRIVATE_READ_STAGE=" + label + ";HTTP=" +
+              (status.group(1) if status else "UNKNOWN") + ";EXIT=" + str(result.returncode))
+        raise ValueError("PRIVATE_READ_STAGE_FAILED")
+    print("PRIVATE_READ_STAGE=" + label + ";RESULT=PASS")
+    return result.stdout
+
+
+def gh_json(label, path):
+    return json.loads(gh_call(label, ["api", path]))
 
 
 def download():
@@ -26,17 +39,16 @@ def download():
     release.mkdir(mode=0o700)
     base = "repos/" + REPO
     q = Q
-    verify_release(q, gh_json(base), gh_json(base + "/git/ref/tags/v" + q["version"]),
-                   gh_json(base + "/git/commits/" + q["source"]),
-                   gh_json(base + "/releases/tags/v" + q["version"]), gh_json(base + "/pulls/" + q["pr"]))
-    cmp = gh_json(base + "/compare/" + q["source"] + "...main")
+    verify_release(q, gh_json("REPO", base), gh_json("TAG", base + "/git/ref/tags/v" + q["version"]),
+                   gh_json("SOURCE", base + "/git/commits/" + q["source"]),
+                   gh_json("RELEASE", base + "/releases/tags/v" + q["version"]), gh_json("PR", base + "/pulls/" + q["pr"]))
+    cmp = gh_json("ANCESTRY", base + "/compare/" + q["source"] + "...main")
     if cmp.get("status") not in ("ahead", "identical") or cmp.get("merge_base_commit", {}).get("sha") != q["source"]:
         raise ValueError("SOURCE_NOT_MAIN_ANCESTOR")
-    subprocess.run(["gh", "release", "download", "v" + q["version"], "--repo", REPO,
+    gh_call("ORIGINAL_ASSETS", ["release", "download", "v" + q["version"], "--repo", REPO,
                     "--dir", str(release), "--pattern", "vf-ui-site-v0.8.4.zip",
                     "--pattern", "vf-ui-registry-v0.8.4.zip", "--pattern", "SHA256SUMS",
-                    "--pattern", "RELEASE_PROVENANCE.json"], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    "--pattern", "RELEASE_PROVENANCE.json"])
     print("FORMAL_RELEASE_METADATA_AND_ORIGINAL_DOWNLOAD=PASS")
 
 
