@@ -18,6 +18,8 @@ REF = "refs/tags/" + TAG
 CANARY = "vf-pages-control-proof-denied-v1"
 CANARY_REF = "refs/tags/" + CANARY
 RULESET = "VF Pages control proof lock v1"
+PROOF_SOURCE = "1d0939db6520c1343a0a6926c7e70a7887a0b331"
+PROOF_TREE = "332f37e12761966a0a86570136d371eba2257b1c"
 WORKFLOW = "pages-tag-proof.yml"
 CONTROL_PR = 4764
 BASE = "repos/" + REPO
@@ -164,54 +166,76 @@ def router(action):
     single_run(inventory("issue_comment", live["created_at"]), run_id, title(c["id"]))
     return q, live, run_id
 
-def create():
-    q, _, _ = router("create")
-    # Only this disposable, non-production proof tag; never a release or
-    # protected production tag. No generic ref or commit arguments.
-    require_missing_tag(TAG)
+def locked_proof_identity():
+    actual_tag(get(BASE + "/git/ref/tags/" + TAG), PROOF_SOURCE)
+    same_tree(get(BASE + "/git/commits/" + PROOF_SOURCE), PROOF_SOURCE, PROOF_TREE)
     require_missing_tag(CANARY)
-    status, _, _ = call("POST", BASE + "/git/refs", {"ref": REF, "sha": q["control"]})
-    require(status == 200, "PROOF_TAG_CREATE_DENIED_" + str(status))
-    actual_tag(get(BASE + "/git/ref/tags/" + TAG), q["control"])
-    print("PROOF_TAG_CREATED=PASS;CONTROL=" + q["control"] + ";TREE=" + q["tree"] + ";PROVIDER_WRITE=NO")
+
+
+def mutation_args(label, source):
+    require(re.fullmatch(HEX, source) and source != PROOF_SOURCE, "DISTINCT_REVIEWED_SOURCE")
+    # No caller-controlled destination, credential, command or repository.
+    # Native short-lived job token is used via gh credential helper, not URL.
+    base = ["git", "-c", "credential.helper=", "-c",
+            "credential.helper=!gh auth git-credential", "push", "--porcelain"]
+    remote = "https://github.com/" + REPO + ".git"
+    if label == "CREATE":
+        return base + [remote, source + ":" + CANARY_REF]
+    if label == "UPDATE":
+        return base + ["--force-with-lease=" + REF + ":" + PROOF_SOURCE,
+                       remote, source + ":" + REF]
+    if label == "DELETE":
+        return base + ["--force-with-lease=" + REF + ":" + PROOF_SOURCE, remote, ":" + REF]
+    raise ValueError("FIXED_PROOF_OPERATION")
+
+
+def rule_rejected(returncode, output, label):
+    ref = CANARY_REF if label == "CREATE" else REF
+    # The Git transport exposes GH013 and the remote rejection for the exact ref.
+    # Generic authentication, non-fast-forward, stale lease or HTTP errors
+    # alone are never accepted. Do not echo raw remote messages or credentials.
+    return (returncode != 0 and ref.encode() in output and
+            b"[remote rejected]" in output.lower() and
+            re.search(rb"GH013|repository rule violations", output, re.I) is not None)
+
 
 def verify_platform():
     q, _, _ = router("prove")
     bypass = current_ruleset()
-    actual_tag(get(BASE + "/git/ref/tags/" + TAG), q["control"])
-    require_missing_tag(CANARY)
-    commit = get(BASE + "/git/commits/" + q["control"])
-    parent = commit.get("parents", [])[0]["sha"]
-    require(re.fullmatch(HEX, parent) and parent != q["control"], "PROOF_DISTINCT_PARENT")
-    attempts = [
-        ("CREATE", "POST", BASE + "/git/refs", {"ref": CANARY_REF, "sha": q["control"]}),
-        ("UPDATE", "PATCH", BASE + "/git/refs/tags/" + TAG, {"sha": parent, "force": True}),
-        ("DELETE", "DELETE", BASE + "/git/refs/tags/" + TAG, None),
-    ]
-    for label, method, path, data in attempts:
-        status, rule, _ = call(method, path, data)
-        # Generic 401/403/422 is not proof of an actual ruleset denial.
-        require(status in (403, 422) and rule, "PROOF_" + label + "_RULE_DENIAL_NOT_ESTABLISHED_" + str(status))
-        require_missing_tag(CANARY)
-        actual_tag(get(BASE + "/git/ref/tags/" + TAG), q["control"])
+    locked_proof_identity()
+    require(q["control"] != PROOF_SOURCE, "DISTINCT_REVIEWED_SOURCE")
+    print("REVIEWED_MAIN_ADVANCED=YES;LOCKED_PROOF_TAG_UNCHANGED=PASS")
+    for label in ("CREATE", "UPDATE", "DELETE"):
+        locked_proof_identity()
+        require(current_ruleset() == bypass, "RULESET_DRIFT")
+        p = subprocess.run(mutation_args(label, q["control"]), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, check=False, timeout=45)
+        # Check actual ref even when transport fails; stop on unexpected changes.
+        locked_proof_identity()
+        require(rule_rejected(p.returncode, p.stdout + p.stderr, label),
+                "PROOF_" + label + "_GIT_RULE_DENIAL_NOT_ESTABLISHED")
         print("TAG_" + label + "_RULE_DENIAL=PASS")
     require(current_ruleset() == bypass, "RULESET_DRIFT")
     print("PROOF_TAG_UNCHANGED=PASS;BYPASS_LIST=" + bypass + ";PROVIDER_WRITE=NO")
 
+
 def dispatch():
     q, live, run_id = router("prove")
     current_ruleset()
-    actual_tag(get(BASE + "/git/ref/tags/" + TAG), q["control"])
+    locked_proof_identity()
+    require(q["control"] != PROOF_SOURCE, "DISTINCT_REVIEWED_SOURCE")
     inp = {"comment_id": str(live["id"]), "router_run": str(run_id)}
-    # One genuine tag dispatch, plus an explicit wrong-ref negative.
-    # The receiving workflow has no Environment or provider credentials.
+    # Transport to the existing frozen v1 tag is a genuine dispatch. Its old
+    # child must reject a new main-bound request (TAG_REQUEST). This is NOT a
+    # positive independent admission or a production-control proof.
+    # The second dispatch proves the wrong-ref negative. Neither uses a provider.
     status, _, _ = call("POST", BASE + "/actions/workflows/" + WORKFLOW + "/dispatches",
                        {"ref": TAG, "inputs": {**inp, "negative": "false"}})
     require(status == 200, "TAG_DISPATCH_DENIED_" + str(status))
     status, _, _ = call("POST", BASE + "/actions/workflows/" + WORKFLOW + "/dispatches",
                        {"ref": "main", "inputs": {**inp, "negative": "true"}})
     require(status == 200, "WRONG_REF_FIXTURE_DISPATCH_DENIED_" + str(status))
-    print("EXACT_TAG_DISPATCH_ACCEPTED=YES;WRONG_REF_FIXTURE_DISPATCHED=YES;PROVIDER_WRITE=NO")
+    print("EXISTING_TAG_TRANSPORT_ACCEPTED=YES;OLD_TAG_ADMISSION_EXPECTED_DENIAL=YES;WRONG_REF_FIXTURE_DISPATCHED=YES;PROVIDER_WRITE=NO")
 
 def child():
     e = os.environ
@@ -250,7 +274,7 @@ def child():
 
 if __name__ == "__main__":
     try:
-        handlers = {"create": create, "verify": verify_platform, "dispatch": dispatch, "child": child}
+        handlers = {"verify": verify_platform, "dispatch": dispatch, "child": child}
         require(len(sys.argv) == 2 and sys.argv[1] in handlers, "ACTION")
         handlers[sys.argv[1]]()
     except Exception as exc:
