@@ -5,6 +5,7 @@ No provider credential is used except in the explicitly invoked provider subcomm
 from __future__ import annotations
 
 import base64
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
@@ -17,7 +18,7 @@ from urllib.request import Request, build_opener
 
 from scripts.pages_contract import REPO, REPO_ID, OWNER, TARGETS, require, validate_event
 from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
-                                             verify_handoff, verify_release)
+                                             verify_handoff, verify_release, verify_release_metadata)
 from scripts.pages_readonly_target import _read_project, NoRedirect
 
 ROOT = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "s03-pages-run"
@@ -133,6 +134,91 @@ def request():
     return json.loads((ROOT / "request.json").read_text())
 
 
+D01_EXACT = {
+    "target": "D01", "repository": "llhzx2018/dev-ui", "version": "0.8.4",
+    "source": "06bc93750e8e593f5545c822bd2b98a150bd7a65",
+    "tree": "ff7f107739430c557ece48fb27d76126ee6c4013",
+    "release": "471795722", "asset": "843790773", "bytes": "809986",
+    "sha256": "68ec78a20bbadfbbdf965e0ea4f841f99f00c90eea94c1ba9877a7bedec4254c", "pr": "67",
+}
+D01_ENTRY = "docs/authority/D01_S03_PAGES_ENTRY_V1.json"
+D01_ENTRY_BLOB = "89ecc8943e985c90cf5ae613e0e4decd457b8762"
+D01_VERIFIER = "scripts/checkS03PagesEntry.mjs"
+D01_VERIFIER_BLOB = "7eda36905cbd4f217241d2d4470c52c49359f506"
+D01_ADOPTION = "8582660a62ce2cdb5f19c2ad71415d439814eb2d"
+GOV_ADOPTION = "36612680c670429c42fb31f540d8e62b33e648cd"
+D01_REVIEWED = "ae00b76d5fb3855ed13558c0ad539ab9b4a78661"
+
+
+def require_d01_exact(q):
+    require(all(q.get(k) == v for k, v in D01_EXACT.items()), "D01_EXACT_ADOPTED_CASE_ONLY")
+
+
+def require_ancestor(repo, ancestor, descendant):
+    compare = gh(repo_path(repo) + "/compare/" + ancestor + "..." + descendant)
+    require(compare.get("status") in ("ahead", "identical") and
+            compare.get("merge_base_commit", {}).get("sha") == ancestor, "REVIEWED_AUTHORITY_ANCESTOR")
+    return compare
+
+
+def pinned_file(repo, path, ref, expected_blob):
+    obj = gh(repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
+    require(obj.get("type") == "file" and obj.get("encoding") == "base64"
+            and obj.get("sha") == expected_blob, "OWNING_REVIEWED_BLOB")
+    data = base64.b64decode(obj["content"])
+    require(hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+            == expected_blob, "OWNING_ACTUAL_BLOB_BYTES")
+    return data
+
+
+def verify_d01_adopted_case(q, release):
+    # The owning project has formally adopted this exact alternative *identity*
+    # proof in merged #68/#69. The prior PR API 403 remains a denial, never retried.
+    # It is not a generic fallback, a fabricated PR response, or a privilege change.
+    require_d01_exact(q)
+    repo = q["repository"]
+    base = repo_path(repo)
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "LIVE_AUTHORITY_DRIFT")
+    require_ancestor(GOV, GOV_ADOPTION, q["gov"])
+    require_ancestor(repo, D01_ADOPTION, q["owning"])
+    for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md"):
+        require("S03_PAGES_EXECUTION_ADOPTED=YES" in text_file(repo, path, q["owning"]).splitlines(),
+                "D01_OWNING_MARKER")
+    metadata = gh(base)
+    tag = gh(base + "/git/ref/tags/v" + q["version"])
+    source = gh(base + "/git/commits/" + q["source"])
+    reviewed = gh(base + "/git/commits/" + D01_REVIEWED)
+    compare = require_ancestor(repo, q["source"], q["owning"])
+    name = verify_release_metadata(q, metadata, tag, source, release)
+    proof = ROOT / "owning-entry"
+    proof.mkdir(mode=0o700, parents=True, exist_ok=False)
+    entry = proof / "entry.json"
+    verifier = proof / "checkS03PagesEntry.mjs"
+    witness = proof / "witness.json"
+    entry.write_bytes(pinned_file(repo, D01_ENTRY, q["owning"], D01_ENTRY_BLOB))
+    verifier.write_bytes(pinned_file(repo, D01_VERIFIER, q["owning"], D01_VERIFIER_BLOB))
+    witness.write_text(json.dumps(dict(repo=metadata, tag=tag, source=source,
+                                     reviewed=reviewed, compare=compare, release=release)))
+    for path in (entry, verifier, witness):
+        path.chmod(0o600)
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    result = command("D01_OWNING_EXACT_MERGE_GRAPH", ["node", str(verifier), str(entry), str(witness)],
+                     cwd=proof, env=env)
+    require(result.strip() == b"D01_S03_EXACT_SOURCE_RELEASE_AND_MERGE_GRAPH=PASS;PR_API=DENIED_403;PROVIDER_WRITE=NO",
+            "OWNING_VERIFIER_RECEIPT")
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
+    print("D01_EXACT_OWNING_GRAPH=PASS;PR_API=DENIED_403;PROVIDER_WRITE=NO")
+    return name
+
+
+def prove_d01_identity():
+    # Deliberately no Owner request, private package download, public artifact,
+    # production environment or provider action. Test only newly wired exact gate.
+    q = {**D01_EXACT, "gov": current(GOV), "owning": current(D01_EXACT["repository"])}
+    release = gh(repo_path(q["repository"]) + "/releases/tags/v0.8.4")
+    verify_d01_adopted_case(q, release)
+
+
 def prepare_download():
     q = request()
     repo = q["repository"]
@@ -155,10 +241,13 @@ def prepare_download():
                        urlencode({"status": status, "per_page": 1})).get("total_count") == 0,
                     "W01_NATIVE_WRITER_ACTIVE")
     release = gh(base + "/releases/tags/v" + q["version"])
-    # This full live PR gate is deliberately retained. A 403 stops production.
-    name = verify_release(q, gh(base), gh(base + "/git/ref/tags/v" + q["version"]),
-                          gh(base + "/git/commits/" + q["source"]), release,
-                          gh(base + "/pulls/" + q["pr"]))
+    if q["target"] == "D01":
+        name = verify_d01_adopted_case(q, release)
+    else:
+        # All other versions/targets retain the normal live PR gate. No 403 fallback.
+        name = verify_release(q, gh(base), gh(base + "/git/ref/tags/v" + q["version"]),
+                              gh(base + "/git/commits/" + q["source"]), release,
+                              gh(base + "/pulls/" + q["pr"]))
     cmp = gh(base + "/compare/" + q["source"] + "..." + q["owning"])
     require(cmp.get("status") in ("ahead", "identical") and
             cmp.get("merge_base_commit", {}).get("sha") == q["source"], "SOURCE_NOT_MAIN_ANCESTOR")
@@ -356,7 +445,7 @@ def browser_readback(source):
 if __name__ == "__main__":
     try:
         action = sys.argv[1]
-        handlers = {"intake": intake, "download": prepare_download,
+        handlers = {"intake": intake, "download": prepare_download, "prove-d01-identity": prove_d01_identity,
                     "stage": lambda: prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
                     "handoff": check_handoff, "deploy": deploy, "public-bytes": public_bytes,
                     "browser": lambda: browser_readback(Path(sys.argv[2]).resolve(strict=True))}

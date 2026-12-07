@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 import yaml
 from scripts.check_pages_preflight import StrictLoader
-from scripts.pages_runtime import require_branch, unique_run, verify_canonical
+from scripts.pages_runtime import require_branch, unique_run, verify_canonical, require_d01_exact, D01_EXACT
 
 
 class PagesRuntimeTest(unittest.TestCase):
@@ -71,3 +71,12 @@ class PagesRuntimeTest(unittest.TestCase):
         self.assertEqual(job["environment"], "cloudflare-pages-production")
         self.assertNotIn("wrangler", p.read_text().lower())
         self.assertNotIn("VF_PRIVATE_READ_TOKEN", p.read_text())
+
+
+    def test_d01_alternative_cannot_escape_exact_adopted_case(self):
+        require_d01_exact(dict(D01_EXACT))
+        for key, value in D01_EXACT.items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                require_d01_exact({**D01_EXACT, key: str(value) + "changed"})
+        with self.assertRaises(ValueError):
+            require_d01_exact({})
