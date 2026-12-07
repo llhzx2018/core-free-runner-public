@@ -26,7 +26,7 @@ jobs:
         with:
           repository: llhzx2018/dev-web
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
-          ref: 198d669eda215806ae38dfad9dfe90e203769aba
+          ref: cdb3cd16aed762271dd704e437ca2b0717286c96
           path: private-d02
           persist-credentials: false
           fetch-depth: 0
@@ -36,8 +36,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           set +x
-          test "$(git rev-parse HEAD)" = 198d669eda215806ae38dfad9dfe90e203769aba
-          test "$(git rev-parse HEAD^{tree})" = 156f62af8f7bfc226188a49da45de60b34a43782
+          test "$(git rev-parse HEAD)" = cdb3cd16aed762271dd704e437ca2b0717286c96
+          test "$(git rev-parse HEAD^{tree})" = 2af67c653e5081e983aec04b8b7392a497d6ed50
           test -z "$(git status --porcelain)"
           echo D02_EXACT_SOURCE_TREE=PASS
       - uses: shivammathur/setup-php@v2
@@ -71,7 +71,7 @@ jobs:
           guard LINT bash -c "find src examples -name '*.php' -print0 | xargs -0 -n1 php -l"
           guard EVOLVABILITY python3 -B ../private-gov/governance/agent/project_evolvability_gate.py --project-root .
           guard MODULE_STRUCTURE python3 -B ../private-gov/governance/agent/module_boundary_lint.py --manifest docs/architecture/modules.json
-          guard ARCHITECTURE python3 -B ../private-gov/governance/agent/code_architecture_lint.py --manifest docs/architecture/architecture.json --git-root . --base-sha 8d5dbc820e5330d08bba93b591c52ae5fb7c24f2 --head-sha 198d669eda215806ae38dfad9dfe90e203769aba
+          guard ARCHITECTURE python3 -B ../private-gov/governance/agent/code_architecture_lint.py --manifest docs/architecture/architecture.json --git-root . --base-sha 8d5dbc820e5330d08bba93b591c52ae5fb7c24f2 --head-sha cdb3cd16aed762271dd704e437ca2b0717286c96
           guard OFFICIAL_ASSET_REDIRECT php tests/integration/official_asset_redirect.php
           test "$fail" = 0
       - name: Exact S02 source checkout
@@ -145,7 +145,7 @@ jobs:
           test "$(git -C private-s02 rev-parse HEAD)" = cd6c9e73d13a54ba93f4127258345aed15bee5b4
           test "$(git -C upstream-starter rev-parse HEAD)" = 5d9fba99a728cd681fbc5e3a268516a88a2d3f73
           test -z "$(git -C private-d02 status --porcelain)"
-          python3 -B - private-d02/tooling/materialize_starter.py --d02 private-d02 --source 198d669eda215806ae38dfad9dfe90e203769aba --upstream upstream-starter --s02 private-s02 --d01-zip "$RUNNER_TEMP/d02-d01-registry.zip" --d01-source 4c1646487428b42ade62017cbd5c6cc59b462b00 --d01-sha256 4925110e7fc9de951cfcf035bfe0eeb6cae65633be9498c78800d46993d1d0d0 --destination "$RUNNER_TEMP/d02-consumer" <<'PY'
+          python3 -B - private-d02/tooling/materialize_starter.py --d02 private-d02 --source cdb3cd16aed762271dd704e437ca2b0717286c96 --upstream upstream-starter --s02 private-s02 --d01-zip "$RUNNER_TEMP/d02-d01-registry.zip" --d01-source 4c1646487428b42ade62017cbd5c6cc59b462b00 --d01-sha256 4925110e7fc9de951cfcf035bfe0eeb6cae65633be9498c78800d46993d1d0d0 --destination "$RUNNER_TEMP/d02-consumer" <<'PY'
           import runpy,sys,traceback,pathlib
           script=sys.argv[1];sys.argv=sys.argv[1:];sys.path.insert(0,str(pathlib.Path(script).resolve().parent))
           try: runpy.run_path(script,run_name="__main__")
@@ -214,8 +214,40 @@ jobs:
           npm run build > "$RUNNER_TEMP/d02-vite.log" 2>&1 || { echo D02_VUE_BUILD=FAIL; exit 1; }
           test -s public/build/manifest.json
           echo D02_LOCKED_BUILD=PASS
-      - name: Real trusted HTTPS PHP-FPM and three-engine maintenance
+      - name: Build exact private consumer versions and preserve candidate
+        id: versions
         if: always() && steps.build.outcome == 'success'
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          python3 -B private-d02/tests/fixtures/consumer/build_versions.py --starter "$RUNNER_TEMP/d02-consumer" --d02 "$GITHUB_WORKSPACE/private-d02" --root "$RUNNER_TEMP/d02-upgrade-build" || {
+            grep -E '^ValueError: (Production Composer install required; dev vendor refused|Unadmitted runtime file: [A-Za-z0-9_@./-]+|Incomplete runtime build|Exact clean consumer Git source required|Protected or dependency change requires a different release profile: [A-Za-z0-9_@./-]+|Unsafe FULL member|Forward update required|FULL manifest mismatch|Linked runtime member: [A-Za-z0-9_@./-]+)$' "$RUNNER_TEMP/d02-upgrade-build/fixture-build-error.log" 2>/dev/null | head -5 || true
+            exit 1
+          }
+          cd "$RUNNER_TEMP/d02-consumer"
+          composer install --no-dev --no-interaction --prefer-dist > "$RUNNER_TEMP/d02-production-vendor.log" 2>&1
+          sha256sum -c "$RUNNER_TEMP/d02-lock.sha256" >/dev/null
+          mkdir -m 700 "$RUNNER_TEMP/d02-final-encrypted"
+          tar --exclude='./node_modules' --exclude='./.env' --exclude='./storage/logs/*' -czf "$RUNNER_TEMP/d02-starter.tar.gz" .
+          tar -C "$RUNNER_TEMP/d02-upgrade-build" -czf "$RUNNER_TEMP/d02-fixture-packages.tar.gz" full-0.1.0.zip full-0.1.1.zip full-0.1.2.zip atomic-0.1.1.zip atomic-0.1.2.zip consumer-source.bundle
+          for name in starter fixture-packages;do
+            openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/d02-$name.tar.gz" -out "$RUNNER_TEMP/d02-final-encrypted/$name.cms" -outform DER "$RUNNER_TEMP/d02-recipient.pem"
+            sha256sum "$RUNNER_TEMP/d02-$name.tar.gz" | awk -v n="$name.tar.gz" '{print $1"  "n}' >> "$RUNNER_TEMP/d02-final-encrypted/SHA256.txt"
+            sha256sum "$RUNNER_TEMP/d02-final-encrypted/$name.cms" | awk -v n="$name.cms" '{print $1"  "n}' >> "$RUNNER_TEMP/d02-final-encrypted/SHA256.txt"
+            rm "$RUNNER_TEMP/d02-$name.tar.gz"
+          done
+          echo D02_PRIVATE_EXACT_CONSUMER_ASSETS_ENCRYPTED=PASS
+      - name: Retain original private starter and independently built consumer artifacts
+        if: always() && steps.versions.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: d02-exact-starter-and-consumer-packages-encrypted
+          path: ${{ runner.temp }}/d02-final-encrypted/*
+          retention-days: 14
+          if-no-files-found: error
+      - name: Real trusted HTTPS Clean FULL upgrade and joint recovery
+        if: always() && steps.versions.outcome == 'success'
         run: |
           set -Eeuo pipefail
           set +x
@@ -250,14 +282,29 @@ jobs:
           sudo install -m 0644 "$tls/ca.crt" /usr/local/share/ca-certificates/d02-isolated-ca.crt
           sudo update-ca-certificates > "$RUNNER_TEMP/d02-ca-install.log" 2>&1
           export NODE_EXTRA_CA_CERTS="$tls/ca.crt"
+          export VF_TEST_CA="$tls/ca.crt"
           export VF_TEST_BASE=https://127.0.0.1:18443
           fail=0
-          cleanup(){ if [ -n "${nginxpid:-}" ];then kill "$nginxpid" 2>/dev/null || true;fi; if [ -n "${fpmpid:-}" ];then kill "$fpmpid" 2>/dev/null || true;fi; docker rm -f d02-https-db >/dev/null 2>&1 || true; }
+          cleanup(){ if [ -n "${nginxpid:-}" ];then kill "$nginxpid" 2>/dev/null || true;fi; if [ -n "${fpmpid:-}" ];then kill "$fpmpid" 2>/dev/null || true;fi; if [ -n "${channelpid:-}" ];then kill "$channelpid" 2>/dev/null || true;fi; docker rm -f d02-https-db >/dev/null 2>&1 || true; }
           trap cleanup EXIT
           for engine in sqlite mysql mariadb; do
             export VF_TEST_ENGINE="$engine"
-            app="$RUNNER_TEMP/d02-https-$engine";mkdir -m 700 "$app"
-            cp -a "$RUNNER_TEMP/d02-consumer/." "$app/"
+            fixture="$RUNNER_TEMP/d02-upgrade-$engine";mkdir -m 700 "$fixture"
+            cp "$RUNNER_TEMP/d02-upgrade-build/"*.zip "$fixture/"
+            printf 'D02_ISOLATED_CONSUMER_ONLY\n' > "$fixture/fixture-marker"
+            printf 'good' > "$fixture/fixture-channel"
+            : > "$fixture/fixture-fault"
+            printf 'http://127.0.0.1:18444' > "$fixture/fixture-endpoint"
+            python3 "$GITHUB_WORKSPACE/private-d02/tests/fixtures/consumer/fixture_channel.py" --root "$fixture" --port 18444 > "$RUNNER_TEMP/d02-channel-$engine.log" 2>&1 &
+            channelpid=$!
+            app="$fixture/current";mkdir -m 700 "$app"
+            python3 - "$fixture/full-0.1.0.zip" "$app" <<'PY'
+            import sys,zipfile
+            with zipfile.ZipFile(sys.argv[1]) as z:z.extractall(sys.argv[2])
+            PY
+            test ! -e "$app/node_modules" && test ! -e "$app/.git" && test ! -e "$app/.env"
+            export VF_TEST_FIXTURE_ROOT="$fixture"
+            for i in $(seq 1 10);do if curl -fsS -H 'Authorization: Bearer D02-isolated-read-token' http://127.0.0.1:18444/channel >/dev/null;then break;fi;sleep 1;done
             if [ "$engine" != sqlite ];then
               client=mysql;image=mysql:8.4
               if [ "$engine" = mariadb ];then
@@ -327,16 +374,16 @@ jobs:
             ready=0
             for i in $(seq 1 25);do if curl --cacert "$tls/ca.crt" -fsS "$VF_TEST_BASE/setup" >/dev/null 2>&1;then ready=1;break;fi;sleep 1;done
             if [ "$ready" != 1 ];then echo "D02_HTTPS_START_$engine=FAIL";fail=1;cleanup;continue;fi
-            if "$RUNNER_TEMP/d02-browser-venv/bin/python" "$GITHUB_WORKSPACE/private-d02/tests/browser/member_maintenance.py" > "$RUNNER_TEMP/d02-browser-$engine.log" 2>&1; then
-              grep -E "^D02_(LOGOUT_HTTP [0-9]+|LOGOUT_TARGET /login|LOGOUT_GUEST_DENIAL_PASS|INVALID_AUTHORIZATION_DENIED|MEMBER_PERMISSION_PASS (sqlite|mysql|mariadb)|MEMBER_PROFILE_PASSWORD_PASS (sqlite|mysql|mariadb)|BROWSER_MEMBER_PASS (firefox|webkit)|MEMBER_MAINTENANCE_PASS (sqlite|mysql|mariadb))$" "$RUNNER_TEMP/d02-browser-$engine.log"
-              echo "D02_HTTPS_MAINTENANCE_$engine=PASS"
+            if "$RUNNER_TEMP/d02-browser-venv/bin/python" "$GITHUB_WORKSPACE/private-d02/tests/browser/consumer_upgrade.py" > "$RUNNER_TEMP/d02-browser-$engine.log" 2>&1; then
+              grep -E "^D02_(ISOLATED_UPGRADE_PASS (sqlite|mysql|mariadb)|ISOLATED_BOOT_FAILURE_ROLLBACK_PASS (sqlite|mysql|mariadb)|ISOLATED_STARTUP_RECOVERY_PASS (sqlite|mysql|mariadb)|BROWSER_MAINTENANCE_PASS (firefox|webkit))$" "$RUNNER_TEMP/d02-browser-$engine.log"
+              echo "D02_HTTPS_UPGRADE_RECOVERY_$engine=PASS"
             else
-              grep -E "^D02_(LOGOUT_HTTP [0-9]+|LOGOUT_TARGET /login|LOGOUT_GUEST_DENIAL_PASS|INVALID_AUTHORIZATION_DENIED|MEMBER_PERMISSION_PASS (sqlite|mysql|mariadb)|MEMBER_PROFILE_PASSWORD_PASS (sqlite|mysql|mariadb)|BROWSER_MEMBER_PASS (firefox|webkit)|MEMBER_MAINTENANCE_PASS (sqlite|mysql|mariadb))$" "$RUNNER_TEMP/d02-browser-$engine.log" || true
-              grep -oE 'member_maintenance.py", line [0-9]+|AssertionError|TimeoutError|APIRequestContext\.[a-z]+: [A-Za-z ]{1,100}|unable to verify the first certificate|self-signed certificate|certificate has expired|ERR_CERT_[A-Z_]+' "$RUNNER_TEMP/d02-browser-$engine.log" | tail -10 || true
-              echo "D02_HTTPS_MAINTENANCE_$engine=FAIL";fail=1
+              grep -E "^D02_(ISOLATED_UPGRADE_PASS (sqlite|mysql|mariadb)|ISOLATED_BOOT_FAILURE_ROLLBACK_PASS (sqlite|mysql|mariadb)|ISOLATED_STARTUP_RECOVERY_PASS (sqlite|mysql|mariadb)|BROWSER_MAINTENANCE_PASS (firefox|webkit))$" "$RUNNER_TEMP/d02-browser-$engine.log" || true
+              grep -oE 'consumer_upgrade.py", line [0-9]+|AssertionError|TimeoutError|APIRequestContext\.[a-z]+: [A-Za-z ]{1,100}|unable to verify the first certificate|self-signed certificate|certificate has expired|ERR_CERT_[A-Z_]+' "$RUNNER_TEMP/d02-browser-$engine.log" | tail -10 || true
+              echo "D02_HTTPS_UPGRADE_RECOVERY_$engine=FAIL";fail=1
             fi
             cleanup
-            nginxpid=;fpmpid=
+            nginxpid=;fpmpid=;channelpid=
           done
           test "$fail" = 0
       - name: Purge private code and all plaintext workspaces
