@@ -1,0 +1,95 @@
+name: Fixed Pages exact authority-only adoption admission (temporary)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths: ['.github/workflows/fixed-pages-authority-diff-admission.yml']
+permissions:
+  contents: read
+concurrency:
+  group: fixed-pages-exact-authority-admission
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'llhzx2018/system-runner-public' && github.actor == 'llhzx2018' && github.event.pull_request.user.login == 'llhzx2018' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'temporary/fixed-pages-authority-diff-admission'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: GOV01
+            repository: llhzx2018/gov-doc
+            base: 4ba142807b546a5801c5ad49df2bf70136413c3c
+            candidate: 43bb51e7e27f9c5ce85106b29aeba259e8566523
+            tree: 3cc6e31611e4c794b36fa2a8e014f14cec106c91
+            paths: '["projects/current/P09_VF_UI/02_CURRENT.md","projects/current/P10_VF_App/02_CURRENT.md"]'
+          - project: DEV01
+            repository: llhzx2018/dev-ui
+            base: 8582660a62ce2cdb5f19c2ad71415d439814eb2d
+            candidate: a0fc2e00716e796c54232e5797aaf278c89e9851
+            tree: ba4bb072fac379b907e4552db528c3801c318381
+            paths: '["docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"]'
+          - project: WEB01
+            repository: llhzx2018/site-products
+            base: 47feff77e684d9d1783d5746db88aaf5cd152cd9
+            candidate: 31a4e8e4a6b3a9c6484ea200b2d1a2f309b79fc0
+            tree: 174991d134b301fe417a5617e78b7fc78785c066
+            paths: '["docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.candidate }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: private-owning
+      - name: Independently verify exact two append-only authority files
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          REPOSITORY: ${{ matrix.repository }}
+          PROJECT: ${{ matrix.project }}
+          BASE: ${{ matrix.base }}
+          CANDIDATE: ${{ matrix.candidate }}
+          TREE: ${{ matrix.tree }}
+          PATHS: ${{ matrix.paths }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          test "$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)" = "$BASE"
+          test "$(gh api repos/llhzx2018/system-runner-public/commits/main --jq .sha)" = "abfaa7082a08d37b6741b7bf1f6a3e8eaa144281"
+          python3 -B - <<'PY'
+          import json,os,subprocess
+          from pathlib import Path
+          e=os.environ
+          root=Path("private-owning")
+          def git(*args):
+              return subprocess.check_output(["git","-C",str(root),*args],stderr=subprocess.PIPE)
+          def check(condition,label):
+              if not condition: raise SystemExit(label)
+          base,head=e["BASE"],e["CANDIDATE"]
+          paths=set(json.loads(e["PATHS"]))
+          check(git("rev-parse","HEAD").decode().strip()==head,"HEAD_DRIFT")
+          check(git("rev-parse","HEAD^{tree}").decode().strip()==e["TREE"],"TREE_DRIFT")
+          check(git("rev-parse","HEAD^").decode().strip()==base,"PARENT_DRIFT")
+          check(set(git("diff","--name-only",base,head).decode().splitlines())==paths,"EXTRA_DIFF")
+          marker=b"S03_FIXED_PAGES_CONTROL=abfaa7082a08d37b6741b7bf1f6a3e8eaa144281:e544fa1a7b8a900b044026905681ff4c9d422966"
+          for path in sorted(paths):
+              old=git("show",base+":"+path)
+              new=(root/path).read_bytes()
+              check(new.startswith(old.rstrip()+b"\n\n"),"NOT_APPEND_ONLY")
+              check(new.splitlines().count(marker)==1,"EXACT_CONTROL_MARKER")
+              check(b"S03_PAGES_WRITER_ACTIVE=YES" not in new[len(old.rstrip()):].splitlines(),"WRITER_ACTIVATED")
+          if e["PROJECT"]=="WEB01":
+              check((root/"docs/authority/CURRENT.md").read_bytes().splitlines().count(b"S03_PAGES_WRITER_ACTIVE=NO")==1,"WRITER_NOT_OFF")
+          check(git("status","--porcelain")==b"","DIRTY_CHECKOUT")
+          print(e["PROJECT"]+"_EXACT_TWO_DOC_AUTHORITY_DIFF=PASS")
+          print("ALL_NON_AUTHORITY_SOURCE_UNCHANGED=PASS;PROVIDER_WRITE=NO")
+          PY
+      - name: Clean private checkout
+        if: always()
+        run: |
+          rm -rf -- "$GITHUB_WORKSPACE/private-owning"
+          test ! -e "$GITHUB_WORKSPACE/private-owning"
+          echo PRIVATE_CLEANUP=PASS
