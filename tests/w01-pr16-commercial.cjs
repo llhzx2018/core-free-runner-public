@@ -57,6 +57,9 @@ const browserTest=async()=>{
     assert.equal(await page.locator('.ws-tabs [role="tab"]').count(),1);
     await page.getByRole('button',{name:'文档中心',exact:true}).first().click();
     await page.getByRole('heading',{name:'文档中心'}).waitFor();
+    // Global search is intentionally retained across centers. Clear the prior
+    // D03 project term before asserting the unfiltered knowledge index.
+    await search.fill('');
     assert(await page.locator('.ws-doc-index-item').count()>=17,'real customer-reading index');
     await search.fill('D01');
     assert.equal(await page.locator('.ws-doc-index-item').count(),1,'knowledge center scoped search');
