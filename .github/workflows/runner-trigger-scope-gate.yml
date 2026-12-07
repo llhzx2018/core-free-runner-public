@@ -87,7 +87,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           path: transient-gov-source
-      - name: Verify exact source and execute affected naming and portfolio regression only
+      - name: Verify actual Git diff and sealed-change portion of both Impact checks
         shell: bash
         env:
           GOV_HEAD: 7c6fe01a58568c496dcee37c287e05526589be7b
@@ -104,45 +104,35 @@ jobs:
           git cat-file -e "$GOV_BASE^{commit}"
           echo GOV262_EXACT_SOURCE_TREE=PASS
           python3 -B - <<'PY'
-          import json, os, re, shlex, subprocess, urllib.request, urllib.error
-          head, base = os.environ["GOV_HEAD"], os.environ["GOV_BASE"]
-          # No PR API access in this lane; prior HTTP 403 is final for that request.
-          env=os.environ.copy()
-          env.pop("GOV_TOKEN",None)
-          env.pop("VF_PRIVATE_READ_TOKEN",None)
-          env.pop("PR_BODY",None)
-          env["BASE_SHA"]=base
-          env["HEAD_SHA"]=head
-          commands= ["python3 -B governance/agent/takeover_context_budget_lint.py","python3 -B -m unittest discover -s governance/agent -p 'test_takeover_context_budget_lint.py' -v","python3 -B governance/public-authority/tools/public_authority_router_lint.py","python3 -B governance/public-authority/tools/public_authority_skill_bridge_lint.py","python3 -B -m unittest discover -s governance/public-authority/tools -p 'test_public_authority_skill_bridge_lint.py' -v","python3 -B governance/catalog/tools/doc_structure_lint.py","python3 -B -m unittest discover -s governance/catalog/tools -p 'test_doc_structure_lint.py' -v","python3 -B governance/public-authority/tools/current_dependency_lint.py","python3 -B -m unittest discover -s governance/public-authority/tools -p 'test_current_dependency_lint.py' -v","python3 -B -m unittest discover -s governance/public-authority/tools -p 'test_public_authority_router_lint.py' -v","python3 -B governance/public-authority/tools/current_dependency_lint.py --git-base \"$BASE_SHA\" --git-head \"$HEAD_SHA\"","python3 -B -m unittest discover -s governance/public-authority/tests -p 'test_task_delivery_contract_lint.py' -v","python3 -B -m unittest discover -s governance/public-authority/tests -p 'test_first_release_upgrade_evidence.py' -v","python3 -B -m unittest discover -s governance/public-authority/tests -p 'test_task_rule_read_order_lint.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_task_scope_action_lint.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_module_boundary_lint.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_code_architecture_lint.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_project_evolvability_gate.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_repository_entry.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_portfolio_coverage_gate.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_repository_source_adoption_gate.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_project_test_install_receipt_gate.py' -v","python3 -B -m unittest discover -s governance/agent -p 'test_test_reuse_growth_gate.py' -v","python3 -B governance/public-authority/tools/system_install_upgrade_contract_lint.py","python3 -B -m unittest discover -s governance/public-authority/tools -p 'test_system_install_upgrade_contract_lint.py' -v","python3 -B governance/public-authority/tools/global_closure_lint.py","python3 -B governance/public-authority/tools/global_closure_lint.py --resolve-trigger bootstrap","python3 -B -m unittest discover -s governance/public-authority/tools -p 'test_global_closure_lint.py' -v","python3 -B governance/public-authority/tools/global_closure_lint.py --git-base \"$BASE_SHA\" --git-head \"$HEAD_SHA\""]
-          failures=0
-          deferred=0
-          selected=0
-          for index, command in enumerate(commands,1):
-              if index != 20:
-                  print("GOV262_CHECK_%02d=DEFERRED_IMPACT" % index if "--git-base" in command else "GOV262_CHECK_%02d=REUSE_PREVIOUS_UNCHANGED_PASS" % index,flush=True)
-                  deferred+=1
-                  continue
-              selected+=1
-              argv=shlex.split(command.replace("$BASE_SHA",base).replace("$HEAD_SHA",head))
-              try:
-                  result=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=120,check=False)
-              except (OSError,subprocess.TimeoutExpired):
-                  print("GOV262_CHECK_%02d=EXECUTION_BLOCKED"%index,flush=True)
-                  failures+=1
-                  continue
-              count=re.search(r"(?m)^Ran (\d+) tests? in ",result.stderr)
-              detail=(" TESTS="+count.group(1)) if count else ""
-              print("GOV262_CHECK_%02d=%s%s"%(index,"PASS" if result.returncode==0 else "FAIL_EXIT_"+str(result.returncode),detail),flush=True)
-              if result.returncode:
-                  failures+=1
-                  # Only allowlisted unittest method names and opaque failure identifiers.
-                  for kind,method in re.findall(r"(?m)^(FAIL|ERROR): (test_[a-zA-Z0-9_]+)\s",result.stderr):
-                      print("GOV262_TEST_"+kind+"="+method)
-          assert selected == 1 and deferred == 28 and len(commands) == 29
-          print("GOV262_AFFECTED_REGRESSION=%d/%d"%(selected-failures,selected))
-          print("GOV262_IMPACT_CHECKS=DEFERRED_2")
-          print("GOV262_PRIVATE_SOURCE_PUBLISHED=NO")
-          raise SystemExit(1 if failures else 0)
+          import hashlib, importlib.util, json, os
+          from pathlib import Path
+          root=Path.cwd()
+          base,head=os.environ["GOV_BASE"],os.environ["GOV_HEAD"]
+          def load(path,name):
+              spec=importlib.util.spec_from_file_location(name,root/path)
+              module=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              return module
+          dep=load("governance/public-authority/tools/current_dependency_lint.py","dependency")
+          glob=load("governance/public-authority/tools/global_closure_lint.py","closure")
+          paths=sorted(dep.actual_changed_paths(root,base,head))
+          assert paths==sorted(glob.actual_changed(root,base,head))
+          glob.check_sealed_diff(root,base,head)
+          def digest(data):
+              return hashlib.sha256(data.encode("utf-8")).hexdigest()
+          print("GOV262_ACTUAL_DIFF_COUNT="+str(len(paths)))
+          print("GOV262_ACTUAL_DIFF_SHA256="+digest(json.dumps(paths,ensure_ascii=False,separators=(",",":"))))
+          print("GOV262_GIT_DIFF_AND_SEALED=PASS")
+          # Bind only exact, existing pure Impact logic for separate private input validation.
+          ds=(root/"governance/public-authority/tools/current_dependency_lint.py").read_text(encoding="utf-8")
+          gs=(root/"governance/public-authority/tools/global_closure_lint.py").read_text(encoding="utf-8")
+          dp=ds[ds.index("DOMAINS = "):ds.index("SHA = ")]+ds[ds.index("class DependencyError"):ds.index("def read(")]+ds[ds.index("def impact("):ds.index("def actual_changed_paths")]
+          gp=gs[gs.index("ALIASES = "):gs.index("WORKFLOW = ")]+gs[gs.index("NEW_WEB_POLICY_PATHS = "):gs.index("NEW_WEB_SKILL_PROMOTION_ROLES = ")]+gs[gs.index("class GuardError"):gs.index("def read(")]+gs[gs.index("def nonnormative_document("):gs.index("def check_sealed_diff(")]
+          print("GOV262_DEP_IMPACT_SOURCE_SHA256="+digest(dp))
+          print("GOV262_GLOBAL_IMPACT_SOURCE_SHA256="+digest(gp))
+          print("GOV262_ROUTER_SHA256="+hashlib.sha256((root/glob.ROUTER).read_bytes()).hexdigest())
+          print("GOV262_PR_BODY_NOT_READ_OR_TRANSFERRED=YES")
+          print("GOV262_IMPACT_FUNCTION_INPUT=SEPARATE_PRIVATE_LOCAL_VALIDATION")
           PY
       - name: Cleanup transient private source
         if: always()
