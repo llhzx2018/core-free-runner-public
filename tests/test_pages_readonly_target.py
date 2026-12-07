@@ -2,7 +2,7 @@ import json
 from urllib.error import HTTPError
 import unittest
 
-from scripts.pages_readonly_target import Denied, NoRedirect, project_read
+from scripts.pages_readonly_target import Denied, NoRedirect, project_read, deployment_inventory
 
 
 class Response:
@@ -92,6 +92,33 @@ class PagesReadonlyTargetTest(unittest.TestCase):
         self.assertIsNone(NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.invalid"))
         with self.assertRaises(Denied):
             project_read("D01", self.account, self.token, Transport(self.payload(), redirected=True))
+
+
+    def test_deployment_inventory_exact_native_only(self):
+        payload = {"success": True, "result": [{"id": "one", "url": "https://abc.vf-ui.pages.dev",
+                   "aliases": ["https://vf-ui.pages.dev", "https://custom.example"]}],
+                   "result_info": {"page": 1, "total_pages": 1, "total_count": 1}}
+        transport = Transport(payload)
+        self.assertEqual(deployment_inventory("D01", self.account, self.token, expected_id="one", opener=transport), 1)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0].method, "GET")
+        self.assertTrue(transport.calls[0].full_url.endswith("/pages/projects/vf-ui/deployments"))
+
+    def test_deployment_inventory_wrong_native_and_canonical_denied(self):
+        for url in ("http://abc.vf-ui.pages.dev", "abc.vf-ui.pages.dev",
+                    "https://abc.vf-app.pages.dev", "https://user@abc.vf-ui.pages.dev"):
+            payload = {"success": True, "result": [{"id": "one", "url": url}]}
+            with self.subTest(url=url), self.assertRaises(Denied):
+                deployment_inventory("D01", self.account, self.token, opener=Transport(payload))
+        payload = {"success": True, "result": [{"id": "one", "url": "https://abc.vf-ui.pages.dev"}]}
+        with self.assertRaisesRegex(Denied, "CANONICAL_NOT_IN_PROVIDER_LIST"):
+            deployment_inventory("D01", self.account, self.token, expected_id="other", opener=Transport(payload))
+
+    def test_deployment_inventory_403_never_retried(self):
+        transport = Transport({}, status=403)
+        with self.assertRaisesRegex(Denied, "PROVIDER_HTTP_403"):
+            deployment_inventory("D01", self.account, self.token, opener=transport)
+        self.assertEqual(len(transport.calls), 1)
 
 
 if __name__ == "__main__":

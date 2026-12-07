@@ -57,18 +57,20 @@ def _read_project(target, account, token, opener=None):
     return p
 
 
-def deployment_inventory(target, account, token, expected_id=None, allow_empty=False):
+def deployment_inventory(target, account, token, expected_id=None, allow_empty=False, opener=None):
     slug = TARGETS.get(target)
     if not slug or not re.fullmatch(r"[0-9a-fA-F]{32}", account or "") or not token:
         raise Denied("FIXED_PROJECT_OR_CREDENTIAL_MISSING")
     host = slug + ".pages.dev"
     base = f"https://api.cloudflare.com/client/v4/accounts/{account}/pages/projects/{slug}/deployments"
-    transport = build_opener(NoRedirect())
+    transport = opener if opener is not None else build_opener(NoRedirect())
     seen, hosts = set(), set()
     expected_total = None
 
     def native_host(raw, alias=False):
         if not isinstance(raw, str):
+            raise Denied("NATIVE_DEPLOYMENT_URL")
+        if not alias and not raw.startswith("https://"):
             raise Denied("NATIVE_DEPLOYMENT_URL")
         u = urlsplit(raw if "://" in raw else "https://" + raw)
         if alias and u.hostname and not u.hostname.endswith(".pages.dev"):
