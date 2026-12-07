@@ -21,7 +21,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def project_read(target, account, token, opener=None):
+def _read_project(target, account, token, opener=None):
     # Target never comes from a URL, arbitrary slug or account supplied in an approval.
     slug = TARGETS.get(target)
     if not slug or not re.fullmatch(r"[0-9a-fA-F]{32}", account or "") or not token:
@@ -52,9 +52,13 @@ def project_read(target, account, token, opener=None):
             p.get("name") == slug and p.get("subdomain") == host and
             p.get("production_branch") == "main" and "source" in p and p["source"] is None):
         raise Denied("DIRECT_UPLOAD_TARGET_IDENTITY")
-    # No provider response, account ID, token, custom domain inventory or
-    # deployment details escape into public logs.
-    return {"target": target, "project": slug, "native_host": host,
+    return p
+
+
+def project_read(target, account, token, opener=None):
+    _read_project(target, account, token, opener)
+    slug = TARGETS[target]
+    return {"target": target, "project": slug, "native_host": slug + ".pages.dev",
             "provider_read": "PASS", "provider_write": "NOT_TESTED"}
 
 

@@ -12,7 +12,7 @@ import re
 import stat
 import zipfile
 
-from scripts.check_pages_preflight import TARGETS, require
+from scripts.pages_contract import TARGETS, require
 
 D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
 D01_ROOT = {"index.html", "release.json", "robots.txt"}

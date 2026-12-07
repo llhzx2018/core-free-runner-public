@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 import re
 from datetime import datetime, timezone
@@ -11,25 +12,10 @@ from pathlib import Path
 import yaml
 
 RESERVED = ("cloudflare-pages-production", "cloudflare_account_id", "cloudflare_api_token")
-REPO = "llhzx2018/system-runner-public"
-REPO_ID = 1334918847
-OWNER = "llhzx2018"
-OWNER_ID = 211045687
-TARGETS = {
-    "D01": ("llhzx2018/dev-ui", 1480367609, "vf-ui"),
-    "W01": ("llhzx2018/site-products", 1482052934, "vf-app"),
-}
-HEX = r"[a-f0-9]{40}"
-REQUEST = re.compile(
-    rf"VF-S03-PAGES-V1 TARGET=(D01|W01) ACTION=(deploy|rollback)"
-    rf" VERSION=((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
-    rf" SOURCE=({HEX}) TREE=({HEX}) RELEASE=([1-9][0-9]{{0,14}})"
-    rf" ASSET=([1-9][0-9]{{0,14}}) BYTES=([1-9][0-9]{{0,8}})"
-    rf" SHA256=([a-f0-9]{{64}}) PR=([1-9][0-9]{{0,9}})"
-    rf" GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})"
-)
-FIELDS = ("target", "action", "version", "source", "tree", "release", "asset",
-          "bytes", "sha256", "pr", "gov", "owning", "control")
+# Support direct execution by existing CI as well as module imports.
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.pages_contract import (REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, require, owner, parse_request, validate_event)
 
 
 class StrictLoader(yaml.BaseLoader):
@@ -48,56 +34,6 @@ def mapping(loader, node):
 
 StrictLoader.add_constructor("tag:yaml.org,2002:map", mapping)
 
-
-def require(condition, label):
-    if not condition:
-        raise ValueError(label)
-
-
-def owner(user):
-    return isinstance(user, dict) and user.get("login") == OWNER and user.get("id") == OWNER_ID
-
-
-def parse_request(body):
-    match = REQUEST.fullmatch(body) if isinstance(body, str) else None
-    require(match, "EXACT_REQUEST")
-    result = dict(zip(FIELDS, match.groups()))
-    result.update(zip(("repository", "repository_id", "pages_project"), TARGETS[result["target"]]))
-    return result
-
-
-def validate_event(event, context, live_comment, now, designated_pr):
-    """Pure admission fixture; caller must independently obtain authoritative live data.
-    A successful fixture is NOT deployment authority or proof of platform protection.
-    """
-    require(context.get("repository") == REPO and context.get("repository_id") == REPO_ID,
-            "REPOSITORY")
-    require(context.get("event_name") == "issue_comment" and
-            context.get("ref") == "refs/heads/main" and context.get("run_attempt") == 1 and
-            context.get("actor") == OWNER and context.get("triggering_actor") == OWNER,
-            "OWNER_MAIN_SINGLE_ATTEMPT")
-    require(owner(event.get("sender")) and event.get("action") == "created", "OWNER_EVENT")
-    issue = event.get("issue", {})
-    require(isinstance(designated_pr, int) and designated_pr > 0 and
-            issue.get("number") == designated_pr and issue.get("pull_request") and
-            issue.get("state") == "closed", "DESIGNATED_CONTROL_PR")
-    comment = event.get("comment", {})
-    require(owner(comment.get("user")) and comment.get("author_association") == "OWNER" and
-            isinstance(comment.get("id"), int) and comment["id"] > 0 and
-            comment.get("created_at") == comment.get("updated_at"), "OWNER_CREATED_COMMENT")
-    require(owner(live_comment.get("user")) and live_comment.get("author_association") == "OWNER" and
-            all(live_comment.get(k) == comment.get(k) for k in
-                ("id", "body", "created_at", "updated_at")), "LIVE_COMMENT")
-    try:
-        created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
-        age = (now - created).total_seconds()
-    except (KeyError, TypeError, ValueError, AttributeError):
-        raise ValueError("STALE") from None
-    require(0 <= age <= 3600, "STALE")
-    result = parse_request(comment.get("body"))
-    require(context.get("sha") == result["control"] and
-            context.get("live_main") == result["control"], "TRUSTED_EXACT_MAIN")
-    return result
 
 
 def inspect_workflow(path):
