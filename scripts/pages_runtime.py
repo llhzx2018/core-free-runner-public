@@ -47,7 +47,8 @@ def command(label, args, cwd=None, env=None):
 
 
 def gh(path):
-    return json.loads(command("GITHUB_READ", ["gh", "api", path]))
+    env={k:v for k,v in os.environ.items() if k not in ("CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN")}
+    return json.loads(command("GITHUB_READ", ["gh", "api", path],env=env))
 
 
 def repo_path(repo):
@@ -414,7 +415,7 @@ def verify_canonical(p, source):
     return deployment
 
 
-def deploy():
+def deploy(before_write=None):
     q, site = check_handoff()
     account, token = os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN")
     target = q["target"]
@@ -432,6 +433,9 @@ def deploy():
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
     env.update({"CLOUDFLARE_ACCOUNT_ID": account, "CLOUDFLARE_API_TOKEN": token,
                 "CI": "true", "WRANGLER_SEND_METRICS": "false"})
+    if marker is not None:
+        require(before_write is not None, "FIXED_FINAL_REQUEST_CHECK_REQUIRED")
+        before_write()
     print("PROVIDER_WRITE_ATTEMPTED=YES", flush=True)
     try:
         command("WRANGLER_UPLOAD", [str(WRANGLER), "pages", "deploy", str(site),

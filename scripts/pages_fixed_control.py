@@ -270,13 +270,34 @@ def download():
     private_authority()
     runtime.prepare_download()
 
+def receipt():
+    q=runtime.request()
+    if q["fixed_kind"]=="sync":
+        from scripts.pages_fixed_hourly import authority
+        authority()
+    else:
+        require(q["fixed_kind"]=="deploy","FIXED_WRITE_AUTHORITY_MODE")
+        private_authority()
+    runtime.put_output("checked_at",str(int(datetime.now(timezone.utc).timestamp())))
+
+def require_fresh_receipt(stamp,now):
+    require(isinstance(stamp,str) and re.fullmatch(r"[1-9][0-9]{0,11}",stamp) is not None and
+            0<=now-int(stamp)<=600,"FIXED_WRITE_AUTHORITY_STALE")
+
+def recheck_before_write():
+    q=runtime.request()
+    kind,new,tree,id=child()
+    require({**new,"fixed_tree":tree,"fixed_comment":id,"fixed_kind":kind}==q,"FIXED_PREWRITE_REQUEST_DRIFT")
+    require_fresh_receipt(os.environ.get("AUTHORITY_CHECKED_AT"),int(datetime.now(timezone.utc).timestamp()))
+    print("FIXED_FINAL_LIVE_REQUEST_AND_AUTHORITY_RECEIPT=PASS")
+
 def deploy():
     require(runtime.request().get("fixed_kind")=="deploy","FIXED_DEPLOY_MODE")
-    runtime.deploy()
+    runtime.deploy(before_write=recheck_before_write)
 
 if __name__=="__main__":
     try:
-        handlers={"route":route,"schedule-route":schedule_route,"intake":intake,"authority":private_authority,"download":download,
+        handlers={"route":route,"schedule-route":schedule_route,"intake":intake,"authority":private_authority,"receipt":receipt,"download":download,
                   "deploy":deploy,"stage":lambda:runtime.prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
                   "handoff":runtime.check_handoff,"public-bytes":runtime.public_bytes,
                   "browser":lambda:runtime.browser_readback(Path(sys.argv[2]).resolve(strict=True))}

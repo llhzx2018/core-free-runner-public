@@ -45,6 +45,12 @@ class FixedControlTest(unittest.TestCase):
             with self.assertRaises(ValueError):run_identity({**row,**patch},5,"issue_comment","main",title,OWNER,OWNER_ID)
         for rows in ([],[row,{**row,"id":6}],[{**row,"run_attempt":2}]):
             with self.assertRaises(ValueError):unique({"total_count":len(rows),"workflow_runs":rows},5,title)
+    def test_prewrite_authority_receipt_fail_closed(self):
+        require_fresh_receipt("1000",1000)
+        require_fresh_receipt("1000",1600)
+        for stamp,now in ((None,1000),("",1000),("1000",1601),("1000",999),("1e3",1000)):
+            with self.subTest(stamp=stamp,now=now),self.assertRaises(ValueError):
+                require_fresh_receipt(stamp,now)
     def test_actual_workflow_isolation(self):
         p=Path(__file__).resolve().parents[1]/".github/workflows"/WORKFLOW
         data=yaml.load(p.read_text(),Loader=StrictLoader)
@@ -65,3 +71,7 @@ class FixedControlTest(unittest.TestCase):
         self.assertNotIn("secrets.",str(data["jobs"]["hourly-router"]))
         self.assertEqual(data["jobs"]["prepare"]["needs"],"admission")
         self.assertEqual(data["jobs"]["readonly"]["needs"],"admission")
+        for name in ("deploy","hourly-apply"):
+            self.assertIn("write-authority",data["jobs"][name]["needs"])
+            self.assertIn("AUTHORITY_CHECKED_AT",str(data["jobs"][name]))
+        self.assertNotIn("environment",data["jobs"]["write-authority"])

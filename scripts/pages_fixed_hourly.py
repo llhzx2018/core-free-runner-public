@@ -199,12 +199,18 @@ def apply():
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
     env.update({"CLOUDFLARE_ACCOUNT_ID":account,"CLOUDFLARE_API_TOKEN":token,"CI":"true","WRANGLER_SEND_METRICS":"false"})
     require(runtime.WRANGLER.is_file(),"HOURLY_LOCKED_WRANGLER")
+    fixed.recheck_before_write()
     print("W01_PROVIDER_WRITE_ATTEMPTED=YES",flush=True)
     try:
         runtime.command("W01_CHANGED_ONLY_UPLOAD",[str(runtime.WRANGLER),"pages","deploy",str(site),
                         "--project-name=vf-app","--branch=main","--commit-hash="+source,"--commit-message="+marker],cwd=work,env=env)
     except Exception:
         print("W01_PROVIDER_WRITE_OUTCOME=UNKNOWN;NO_AUTOMATIC_RETRY_OR_ROLLBACK")
+        try:
+            actual,new_id,_,_=provider()
+            print("W01_AFTER_FAILURE_SOURCE="+actual+";DEPLOYMENT="+new_id)
+        except Exception:
+            print("W01_AFTER_FAILURE_PROVIDER_STATE=NOT_PROVEN")
         raise
     p=_read_project("W01",account,token)
     new=runtime.verify_canonical(p,source)
