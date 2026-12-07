@@ -69,8 +69,10 @@ const run=async()=>{
     assert.equal(new URL(page.url()).hash,'#/docs/P08/install');
     assert(await page.locator('.ws-guide-list>li').count()>0,'actual matching version guide');
     const prev=await page.locator('select#doc-project-select').inputValue();assert.equal(prev,'P08');
-    await page.selectOption('#doc-project-select','P01');
-    assert(new URL(page.url()).hash.startsWith('#/docs/P01/'),'doc context switches project immediately');
+    const others=await page.locator('#doc-project-select option').evaluateAll(xs=>xs.map(x=>x.value).filter(x=>x&&x!=='P08'));
+    assert(others.length>=1,'at least one other project has explicitly approved documents');
+    await page.selectOption('#doc-project-select',others[0]);
+    assert(new URL(page.url()).hash.startsWith('#/docs/'+encodeURIComponent(others[0])+'/'),'doc context switches to an actually available project');
     await page.getByRole('button',{name:'发行中心',exact:true}).first().click();
     assert.equal(await page.locator('.ws-release-row').count(),1,'P08 search filter persists across sections');
     await page.screenshot({path:out+'/releases-'+width+'.png',fullPage:true});
