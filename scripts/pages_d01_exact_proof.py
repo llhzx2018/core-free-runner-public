@@ -1,0 +1,67 @@
+"""No-provider proof of the exact original D01 v0.8.4 package.
+This is a one-case non-production evidence entry, never a deploy request.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from scripts.pages_release_admission import checked_site, handoff_manifest, verify_handoff, verify_release, digest
+
+Q = dict(target="D01", version="0.8.4", source="06bc93750e8e593f5545c822bd2b98a150bd7a65",
+         tree="ff7f107739430c557ece48fb27d76126ee6c4013", release="471795722", asset="843790773",
+         bytes="809986", sha256="68ec78a20bbadfbbdf965e0ea4f841f99f00c90eea94c1ba9877a7bedec4254c", pr="67")
+REPO = "llhzx2018/dev-ui"
+STAGE = Path(os.environ["RUNNER_TEMP"]) / "s03-pages-d01-proof"
+
+
+def gh_json(path):
+    return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.DEVNULL))
+
+
+def download():
+    STAGE.mkdir(mode=0o700, exist_ok=False)
+    release = STAGE / "release"
+    release.mkdir(mode=0o700)
+    base = "repos/" + REPO
+    q = Q
+    verify_release(q, gh_json(base), gh_json(base + "/git/ref/tags/v" + q["version"]),
+                   gh_json(base + "/git/commits/" + q["source"]),
+                   gh_json(base + "/releases/tags/v" + q["version"]), gh_json(base + "/pulls/" + q["pr"]))
+    cmp = gh_json(base + "/compare/" + q["source"] + "...main")
+    if cmp.get("status") not in ("ahead", "identical") or cmp.get("merge_base_commit", {}).get("sha") != q["source"]:
+        raise ValueError("SOURCE_NOT_MAIN_ANCESTOR")
+    subprocess.run(["gh", "release", "download", "v" + q["version"], "--repo", REPO,
+                    "--dir", str(release), "--pattern", "vf-ui-site-v0.8.4.zip",
+                    "--pattern", "vf-ui-registry-v0.8.4.zip", "--pattern", "SHA256SUMS",
+                    "--pattern", "RELEASE_PROVENANCE.json"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print("FORMAL_RELEASE_METADATA_AND_ORIGINAL_DOWNLOAD=PASS")
+
+
+def prove():
+    q = Q
+    root = STAGE / "site"
+    original = STAGE / "release" / "vf-ui-site-v0.8.4.zip"
+    files = checked_site(q, original)
+    manifest = handoff_manifest(q, files)
+    manifest_hash = digest(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    count = verify_handoff(q, root, manifest, manifest_hash)
+    print(json.dumps({"exact_original_site_bytes": int(q["bytes"]), "site_sha256": q["sha256"],
+                      "static_files": count, "handoff_manifest_sha256": manifest_hash,
+                      "source": q["source"], "tree": q["tree"], "public_artifact_uploaded": False,
+                      "provider_write": False, "handoff_readback": "PASS"}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["download"]:
+            download()
+        elif sys.argv[1:] == ["prove"]:
+            prove()
+        else:
+            raise ValueError("BAD_ACTION")
+    except Exception as error:
+        print("EXACT_HANDOFF_DENIED:" + type(error).__name__)
+        sys.exit(1)
