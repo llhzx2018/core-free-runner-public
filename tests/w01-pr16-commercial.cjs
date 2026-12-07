@@ -70,7 +70,7 @@ const ready=async (page,selector)=>{await page.locator(selector).first().waitFor
     assert((await page.locator('.ws-release-item').count())>=10,'released software list');
     assert.equal(await page.locator('.ws-release-row').count(),0,'no old jump-list row');
     const routeBefore=page.url;
-    await page.locator('.ws-release-item>summary').first().click();
+    await page.locator('.ws-release-item[data-release="P04"]>summary').click();
     await ready(page,'.ws-release-item[open] .ws-release-version');
     await page.locator('.ws-release-item[open] .ws-release-version>summary').first().click();
     assert.equal(routeBefore,page.url,'release detail stays inside current center');
