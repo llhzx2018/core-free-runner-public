@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""S03 locked production candidate: exact request, private preparation, public data handoff.
+No provider credential is used except in the explicitly invoked provider subcommand.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import urlencode, quote
+from urllib.request import Request, build_opener
+
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, require, validate_event, parse_probe
+from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
+                                             verify_handoff, verify_release, verify_release_metadata)
+from scripts.pages_readonly_target import _read_project, deployment_inventory, NoRedirect
+
+ROOT = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "s03-pages-run"
+WORKFLOW = "pages-owner-deploy.yml"
+PROBE_WORKFLOW = "pages-readonly-probe.yml"
+CONTROL_PR = 4764
+SECURITY_CHECK = "S03 Pages Security Required"
+GOV = "llhzx2018/gov-doc"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WRANGLER = REPO_ROOT / "ops/pages/wrangler/node_modules/.bin/wrangler"
+
+
+def deny(code):
+    raise ValueError(code)
+
+
+def command(label, args, cwd=None, env=None):
+    p = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, check=False)
+    if p.returncode:
+        # No raw commands, private responses, product logs or provider output.
+        s = re.search(rb"\bHTTP\s+(\d{3})\b", p.stderr)
+        print(label + "_DENIED;HTTP=" + (s.group(1).decode() if s else "UNKNOWN"))
+        deny(label + "_FAILED")
+    return p.stdout
+
+
+def gh(path):
+    return json.loads(command("GITHUB_READ", ["gh", "api", path]))
+
+
+def repo_path(repo):
+    require(repo in {REPO, GOV, *(v[0] for v in TARGETS.values())}, "FIXED_REPO")
+    return "repos/" + repo
+
+
+def current(repo):
+    return gh(repo_path(repo) + "/git/ref/heads/main")["object"]["sha"]
+
+
+def text_file(repo, path, ref):
+    data = gh(repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
+    require(data.get("type") == "file" and data.get("encoding") == "base64", "AUTHORITY_FILE")
+    return base64.b64decode(data["content"]).decode("utf-8")
+
+
+def put_output(key, value):
+    require(re.fullmatch(r"[a-z_]+", key) and "\n" not in str(value), "OUTPUT_SHAPE")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+        stream.write(key + "=" + str(value) + "\n")
+
+
+def require_branch(branch, sha):
+    protection = branch.get("protection") or {}
+    checks = protection.get("required_status_checks") or {}
+    require(branch.get("protected") is True and protection.get("enabled") is True
+            and branch.get("commit", {}).get("sha") == sha
+            and checks.get("enforcement_level") == "everyone"
+            and SECURITY_CHECK in checks.get("contexts", [])
+            and any(x.get("context") == SECURITY_CHECK and x.get("app_id") == 15368
+                    for x in checks.get("checks", [])), "REQUIRED_BRANCH_PROTECTION")
+
+
+def unique_run(runs, run_id, comment_id, title_prefix="VF-S03-PAGES-V1"):
+    title = title_prefix + " comment-" + str(comment_id)
+    require(runs.get("total_count", 101) <= 100, "RUN_INVENTORY_INCOMPLETE")
+    matched = [r for r in runs.get("workflow_runs", []) if r.get("display_title") == title]
+    require(len(matched) == 1 and matched[0].get("id") == run_id
+            and matched[0].get("run_attempt") == 1 and matched[0].get("event") == "issue_comment",
+            "SINGLE_COMMENT_RUN")
+
+
+def trusted_context(workflow):
+    e = os.environ
+    event = json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
+    sha = e["GITHUB_SHA"]
+    require(e.get("GITHUB_WORKFLOW_REF") == REPO + "/.github/workflows/" + workflow + "@refs/heads/main"
+            and e.get("GITHUB_WORKFLOW_SHA") == sha, "TRUSTED_WORKFLOW")
+    branch = gh(repo_path(REPO) + "/branches/main")
+    require_branch(branch, sha)
+    require(command("LOCAL_CONTROL", ["git", "rev-parse", "HEAD"]).decode().strip() == sha,
+            "CONTROL_CHECKOUT")
+    pr = gh(repo_path(REPO) + "/pulls/" + str(CONTROL_PR))
+    merged = pr.get("merge_commit_sha")
+    require(pr.get("merged") is True and pr.get("base", {}).get("ref") == "main"
+            and pr["base"].get("repo", {}).get("id") == REPO_ID
+            and isinstance(merged, str) and re.fullmatch(r"[a-f0-9]{40}", merged), "CONTROL_ADOPTION")
+    require_ancestor(REPO, merged, sha)
+    for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md"):
+        require("S03_PAGES_EXECUTION_ADOPTED=YES" in
+                (REPO_ROOT / path).read_text().splitlines(), "S03_ADOPTION_NOT_EFFECTIVE")
+    comment = event.get("comment", {})
+    require(type(comment.get("id")) is int and comment["id"] > 0, "COMMENT_ID")
+    live = gh(repo_path(REPO) + "/issues/comments/" + str(comment["id"]))
+    ctx = {"repository": e.get("GITHUB_REPOSITORY"), "repository_id": int(e["GITHUB_REPOSITORY_ID"]),
+           "event_name": e.get("GITHUB_EVENT_NAME"), "ref": e.get("GITHUB_REF"),
+           "run_attempt": int(e["GITHUB_RUN_ATTEMPT"]), "actor": e.get("GITHUB_ACTOR"),
+           "triggering_actor": e.get("GITHUB_TRIGGERING_ACTOR"),
+           "sha": sha, "live_main": branch["commit"]["sha"]}
+    return event, live, ctx
+
+
+def check_single_comment(event, workflow, prefix):
+    comment = event["comment"]
+    query = urlencode({"event": "issue_comment", "created": ">=" + comment["created_at"], "per_page": 100})
+    runs = gh(repo_path(REPO) + "/actions/workflows/" + workflow + "/runs?" + query)
+    unique_run(runs, int(os.environ["GITHUB_RUN_ID"]), comment["id"], prefix)
+
+
+def probe_intake():
+    event, live, ctx = trusted_context(PROBE_WORKFLOW)
+    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR, parser=parse_probe)
+    check_single_comment(event, PROBE_WORKFLOW, "VF-S03-PAGES-READONLY-V1 " + q["target"])
+    put_output("target", q["target"])
+    print("OWNER_EXACT_READONLY_MAIN=PASS;PROVIDER_WRITE=NO")
+
+
+def valid_probe_run(run, q):
+    return (run.get("head_sha") == q["control"] and run.get("event") == "issue_comment"
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and run.get("run_attempt") == 1 and run.get("actor", {}).get("id") == OWNER_ID
+            and run.get("triggering_actor", {}).get("id") == OWNER_ID
+            and re.fullmatch("VF-S03-PAGES-READONLY-V1 " + q["target"] + r" comment-[1-9][0-9]*",
+                             run.get("display_title", "")) is not None)
+
+
+def require_probe(q):
+    base = repo_path(REPO)
+    query = urlencode({"event": "issue_comment", "status": "success", "head_sha": q["control"], "per_page": 100})
+    runs = gh(base + "/actions/workflows/" + PROBE_WORKFLOW + "/runs?" + query)
+    require(runs.get("total_count", 101) <= 100, "PROBE_INVENTORY_INCOMPLETE")
+    for run in runs.get("workflow_runs", []):
+        if not valid_probe_run(run, q):
+            continue
+        run_id = run.get("id")
+        require(type(run_id) is int and run_id > 0, "PROBE_RUN_ID")
+        jobs = gh(base + "/actions/runs/" + str(run_id) + "/attempts/1/jobs")
+        matched = [j for j in jobs.get("jobs", []) if j.get("name") == "S03 Cloudflare GET-only"
+                   and j.get("conclusion") == "success"]
+        if len(matched) != 1:
+            continue
+        steps = matched[0].get("steps", [])
+        if all(any(s.get("name") == name and s.get("conclusion") == "success" for s in steps)
+               for name in ("Verify fresh exact Owner main read-only authorization",
+                            "Only GET fixed Cloudflare project")):
+            print("EXACT_MAIN_PROVIDER_READONLY_PROBE=PASS;RUN=" + str(run_id))
+            return
+    deny("EXACT_MAIN_PROVIDER_READONLY_PROBE_REQUIRED")
+
+
+def intake():
+    event, live, ctx = trusted_context(WORKFLOW)
+    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR)
+    if q["target"] == "D01":
+        require_d01_exact(q)
+    check_single_comment(event, WORKFLOW, "VF-S03-PAGES-V1")
+    require_probe(q)
+    ROOT.mkdir(mode=0o700, parents=False, exist_ok=True)
+    path = ROOT / "request.json"
+    if path.exists():
+        require(json.loads(path.read_text()) == q, "REQUEST_DRIFT")
+    else:
+        path.write_text(json.dumps(q, sort_keys=True))
+        path.chmod(0o600)
+    for key in ("target", "repository", "source", "tree", "owning"):
+        put_output(key, q[key])
+    print("FRESH_EXACT_OWNER_SINGLE_RUN=PASS")
+
+
+def request():
+    return json.loads((ROOT / "request.json").read_text())
+
+
+D01_EXACT = {
+    "target": "D01", "repository": "llhzx2018/dev-ui", "version": "0.8.4",
+    "source": "06bc93750e8e593f5545c822bd2b98a150bd7a65",
+    "tree": "ff7f107739430c557ece48fb27d76126ee6c4013",
+    "release": "471795722", "asset": "843790773", "bytes": "809986",
+    "sha256": "68ec78a20bbadfbbdf965e0ea4f841f99f00c90eea94c1ba9877a7bedec4254c", "pr": "67",
+}
+D01_ENTRY = "docs/authority/D01_S03_PAGES_ENTRY_V1.json"
+D01_ENTRY_BLOB = "89ecc8943e985c90cf5ae613e0e4decd457b8762"
+D01_VERIFIER = "scripts/checkS03PagesEntry.mjs"
+D01_VERIFIER_BLOB = "7eda36905cbd4f217241d2d4470c52c49359f506"
+D01_ADOPTION = "8582660a62ce2cdb5f19c2ad71415d439814eb2d"
+GOV_ADOPTION = "36612680c670429c42fb31f540d8e62b33e648cd"
+D01_REVIEWED = "ae00b76d5fb3855ed13558c0ad539ab9b4a78661"
+
+
+def require_d01_exact(q):
+    require(all(q.get(k) == v for k, v in D01_EXACT.items()), "D01_EXACT_ADOPTED_CASE_ONLY")
+
+
+def require_ancestor(repo, ancestor, descendant):
+    compare = gh(repo_path(repo) + "/compare/" + ancestor + "..." + descendant)
+    require(compare.get("status") in ("ahead", "identical") and
+            compare.get("merge_base_commit", {}).get("sha") == ancestor, "REVIEWED_AUTHORITY_ANCESTOR")
+    return compare
+
+
+def pinned_file(repo, path, ref, expected_blob):
+    obj = gh(repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
+    require(obj.get("type") == "file" and obj.get("encoding") == "base64"
+            and obj.get("sha") == expected_blob, "OWNING_REVIEWED_BLOB")
+    data = base64.b64decode(obj["content"])
+    require(hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+            == expected_blob, "OWNING_ACTUAL_BLOB_BYTES")
+    return data
+
+
+def verify_d01_adopted_case(q, release):
+    # The owning project has formally adopted this exact alternative *identity*
+    # proof in merged #68/#69. The prior PR API 403 remains a denial, never retried.
+    # It is not a generic fallback, a fabricated PR response, or a privilege change.
+    require_d01_exact(q)
+    repo = q["repository"]
+    base = repo_path(repo)
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "LIVE_AUTHORITY_DRIFT")
+    require_ancestor(GOV, GOV_ADOPTION, q["gov"])
+    require_ancestor(repo, D01_ADOPTION, q["owning"])
+    for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md"):
+        require("S03_PAGES_EXECUTION_ADOPTED=YES" in text_file(repo, path, q["owning"]).splitlines(),
+                "D01_OWNING_MARKER")
+    metadata = gh(base)
+    tag = gh(base + "/git/ref/tags/v" + q["version"])
+    source = gh(base + "/git/commits/" + q["source"])
+    reviewed = gh(base + "/git/commits/" + D01_REVIEWED)
+    compare = require_ancestor(repo, q["source"], q["owning"])
+    name = verify_release_metadata(q, metadata, tag, source, release)
+    proof = ROOT / "owning-entry"
+    proof.mkdir(mode=0o700, parents=True, exist_ok=False)
+    entry = proof / "entry.json"
+    verifier = proof / "checkS03PagesEntry.mjs"
+    witness = proof / "witness.json"
+    entry.write_bytes(pinned_file(repo, D01_ENTRY, q["owning"], D01_ENTRY_BLOB))
+    verifier.write_bytes(pinned_file(repo, D01_VERIFIER, q["owning"], D01_VERIFIER_BLOB))
+    witness.write_text(json.dumps(dict(repo=metadata, tag=tag, source=source,
+                                     reviewed=reviewed, compare=compare, release=release)))
+    for path in (entry, verifier, witness):
+        path.chmod(0o600)
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    result = command("D01_OWNING_EXACT_MERGE_GRAPH", ["node", str(verifier), str(entry), str(witness)],
+                     cwd=proof, env=env)
+    require(result.strip() == b"D01_S03_EXACT_SOURCE_RELEASE_AND_MERGE_GRAPH=PASS;PR_API=DENIED_403;PROVIDER_WRITE=NO",
+            "OWNING_VERIFIER_RECEIPT")
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
+    print("D01_EXACT_OWNING_GRAPH=PASS;PR_API=DENIED_403;PROVIDER_WRITE=NO")
+    return name
+
+
+def prove_d01_identity():
+    # Deliberately no Owner request, private package download, public artifact,
+    # production environment or provider action. Test only newly wired exact gate.
+    q = {**D01_EXACT, "gov": current(GOV), "owning": current(D01_EXACT["repository"])}
+    release = gh(repo_path(q["repository"]) + "/releases/tags/v0.8.4")
+    verify_d01_adopted_case(q, release)
+
+
+def recheck_authority():
+    q = request()
+    repo = q["repository"]
+    base = repo_path(repo)
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "LIVE_AUTHORITY_DRIFT")
+    root = text_file(GOV, "CURRENT.md", q["gov"])
+    require("D01/W01 长期受控 S03 Pages 执行路径" in root, "GOV_PAGES_NOT_EFFECTIVE")
+    policy = "projects/current/P09_VF_UI/02_CURRENT.md" if q["target"] == "D01" else "projects/current/P10_VF_App/02_CURRENT.md"
+    require("S03 controlled Pages" in text_file(GOV, policy, q["gov"]), "GOV_PROJECT_PAGES")
+    for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md"):
+        require("S03_PAGES_EXECUTION_ADOPTED=YES" in text_file(repo, path, q["owning"]).splitlines(),
+                "OWNING_PAGES_NOT_EFFECTIVE")
+    if q["target"] == "W01":
+        require("S03_PAGES_WRITER_ACTIVE=YES" in
+                text_file(repo, "docs/authority/CURRENT.md", q["owning"]).splitlines(), "W01_WRITER_NOT_SWITCHED")
+        require(gh(base + "/actions/workflows/sync.yml").get("state") == "disabled_manually",
+                "W01_NATIVE_WRITER_NOT_DISABLED")
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            require(gh(base + "/actions/workflows/sync.yml/runs?" +
+                       urlencode({"status": status, "per_page": 1})).get("total_count") == 0,
+                    "W01_NATIVE_WRITER_ACTIVE")
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
+    print("LIVE_EXACT_GOV_AND_OWNING=PASS")
+
+
+def prepare_download():
+    recheck_authority()
+    q = request()
+    repo = q["repository"]
+    base = repo_path(repo)
+    release = gh(base + "/releases/tags/v" + q["version"])
+    if q["target"] == "D01":
+        name = verify_d01_adopted_case(q, release)
+    else:
+        # All other versions/targets retain the normal live PR gate. No 403 fallback.
+        name = verify_release(q, gh(base), gh(base + "/git/ref/tags/v" + q["version"]),
+                              gh(base + "/git/commits/" + q["source"]), release,
+                              gh(base + "/pulls/" + q["pr"]))
+    cmp = gh(base + "/compare/" + q["source"] + "..." + q["owning"])
+    require(cmp.get("status") in ("ahead", "identical") and
+            cmp.get("merge_base_commit", {}).get("sha") == q["source"], "SOURCE_NOT_MAIN_ANCESTOR")
+    private = ROOT / "release"
+    private.mkdir(mode=0o700)
+    names = {name, "RELEASE_PROVENANCE.json", "SHA256SUMS"}
+    if q["target"] == "D01":
+        names.add("vf-ui-registry-v" + q["version"] + ".zip")
+    args = ["gh", "release", "download", "v" + q["version"], "--repo", repo, "--dir", str(private)]
+    for n in sorted(names):
+        args.extend(["--pattern", n])
+    command("ORIGINAL_DOWNLOAD", args)
+    require({p.name for p in private.iterdir()} == names, "PRIVATE_ASSET_INVENTORY")
+    for n in names:
+        rows = [a for a in release["assets"] if a.get("name") == n and a.get("state") == "uploaded"]
+        data = (private / n).read_bytes()
+        require(len(rows) == 1 and rows[0].get("size") == len(data)
+                and rows[0].get("digest") == "sha256:" + digest(data), "REMOTE_ASSET_BYTES")
+    (ROOT / "release-metadata.json").write_text(json.dumps(release))
+    (ROOT / "release-name").write_text(name)
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
+    print("FORMAL_RELEASE_AND_ORIGINAL_REMOTE_BYTES=PASS")
+
+
+def write_files(root, files):
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for n, data in files.items():
+        path = root / n
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as f:
+            f.write(data)
+
+
+def prepare_stage(source):
+    q = request()
+    require(command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip() == q["source"]
+            and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
+            "OWNING_SOURCE_IDENTITY")
+    archive = ROOT / "release" / (ROOT / "release-name").read_text()
+    files = checked_site(q, archive)
+    if q["target"] == "D01":
+        owning_site = ROOT / "owning-site"
+        command("D01_OWNING_BUNDLE", [sys.executable, "-B", str(source / "scripts/verifyPagesBundle.py"),
+                "--release-dir", str(ROOT / "release"), "--site-dir", str(owning_site), "--version", q["version"],
+                "--source-commit", q["source"], "--source-tree", q["tree"]])
+        command("D01_OWNING_PUBLIC_FILES", ["node", "--input-type=module", "-e",
+                'import {pathToFileURL} from "node:url";const m=await import(pathToFileURL(process.argv[1]));m.publicFiles(process.argv[2]);',
+                str(source / "scripts/verifyPagesAccess.mjs"), str(owning_site)])
+        require({p.relative_to(owning_site).as_posix(): p.read_bytes()
+                 for p in owning_site.rglob("*") if p.is_file()} == files, "D01_OWNING_BYTES")
+    else:
+        command("W01_ISSUED_TEMPLATE", [sys.executable, "-B", "src/sync/issued_template.py",
+                str(ROOT / "release-metadata.json"), str(archive)], cwd=source)
+        provenance = json.loads((ROOT / "release/RELEASE_PROVENANCE.json").read_text())
+        require(all(provenance.get(k) == v for k, v in
+                    {"source": q["source"], "tree": q["tree"], "version": q["version"],
+                     "bytes": int(q["bytes"]), "sha256": q["sha256"]}.items()), "W01_PROVENANCE")
+        command("W01_PUBLIC_PROJECTION", [sys.executable, "-B", "-c",
+                "import json,sys,zipfile;sys.path.insert(0,'src/sync');from projection_policy import validate;validate(json.loads(zipfile.ZipFile(sys.argv[1]).read('catalog.json')))", str(archive)],
+                cwd=source)
+    handoff = ROOT / "handoff"
+    write_files(handoff / "site", files)
+    manifest = handoff_manifest(q, files)
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    (handoff / "manifest.json").write_bytes(raw)
+    manifest_sha = digest(raw)
+    verify_handoff(q, handoff / "site", manifest, manifest_sha)
+    put_output("manifest_sha", manifest_sha)
+    print("OWNING_PUBLIC_DATA_HANDOFF_READY=PASS")
+
+
+def check_handoff():
+    q = request()
+    handoff = ROOT / "handoff"
+    require(set(p.name for p in handoff.iterdir()) == {"site", "manifest.json"}, "HANDOFF_INVENTORY")
+    m = handoff / "manifest.json"
+    require(m.is_file() and not m.is_symlink(), "HANDOFF_MANIFEST_FILE")
+    count = verify_handoff(q, handoff / "site", json.loads(m.read_bytes()), os.environ["EXPECTED_MANIFEST"])
+    print("ACTUAL_HANDOFF_BYTES=PASS;FILES=" + str(count))
+    return q, handoff / "site"
+
+
+def canonical(p):
+    d = p.get("canonical_deployment") or {}
+    meta = (d.get("deployment_trigger") or {}).get("metadata") or {}
+    return d, meta
+
+
+def verify_canonical(p, source):
+    d, meta = canonical(p)
+    require(d.get("environment") == "production" and (d.get("latest_stage") or {}).get("status") == "success"
+            and d.get("is_skipped") is False and (d.get("deployment_trigger") or {}).get("type") == "ad_hoc"
+            and meta.get("branch") == "main" and meta.get("commit_hash") == source,
+            "PROVIDER_CANONICAL_SOURCE")
+    deployment = d.get("id")
+    require(isinstance(deployment, str) and re.fullmatch(r"[a-zA-Z0-9-]{1,80}", deployment), "DEPLOYMENT_ID")
+    return deployment
+
+
+def deploy():
+    q, site = check_handoff()
+    account, token = os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN")
+    target = q["target"]
+    p = _read_project(target, account, token)
+    deployment_inventory(target, account, token, allow_empty=True)
+    _, old = canonical(p)
+    require(old.get("commit_hash") != q["source"], "ALREADY_CANONICAL")
+    require(WRANGLER.is_file(), "LOCKED_WRANGLER_MISSING")
+    work = ROOT / "provider-work"
+    work.mkdir(mode=0o700)
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    env.update({"CLOUDFLARE_ACCOUNT_ID": account, "CLOUDFLARE_API_TOKEN": token,
+                "CI": "true", "WRANGLER_SEND_METRICS": "false"})
+    print("PROVIDER_WRITE_ATTEMPTED=YES", flush=True)
+    try:
+        command("WRANGLER_UPLOAD", [str(WRANGLER), "pages", "deploy", str(site),
+                "--project-name=" + q["pages_project"], "--branch=main",
+                "--commit-hash=" + q["source"], "--commit-message=VF verified official static release"],
+                cwd=work, env=env)
+    except Exception:
+        print("PROVIDER_WRITE_OUTCOME=UNKNOWN;NO_AUTOMATIC_RETRY_OR_ROLLBACK")
+        try:
+            observed = _read_project(target, account, token)
+            _, metadata = canonical(observed)
+            actual = metadata.get("commit_hash")
+            print("PROVIDER_AFTER_FAILURE_SOURCE=" + (actual if isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{40}", actual) else "UNKNOWN"))
+        except Exception:
+            print("PROVIDER_AFTER_FAILURE_SOURCE=NOT_PROVEN")
+        raise
+    print("PROVIDER_UPLOAD_RETURNED=SUCCESS")
+    observed = _read_project(target, account, token)
+    _, metadata = canonical(observed)
+    actual = metadata.get("commit_hash")
+    print("PROVIDER_AFTER_UPLOAD_SOURCE=" + (actual if isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{40}", actual) else "UNKNOWN"))
+    deployment = verify_canonical(observed, q["source"])
+    hosts = deployment_inventory(target, account, token, expected_id=deployment)
+    print("PROVIDER_CANONICAL_SOURCE=PASS;DEPLOYMENT=" + deployment + ";NATIVE_HOSTS=" + str(hosts))
+
+
+def public_bytes():
+    q, site = check_handoff()
+    host = q["pages_project"] + ".pages.dev"
+    transport = build_opener(NoRedirect())
+    count = 0
+    for p in sorted(site.rglob("*")):
+        if not p.is_file():
+            continue
+        name = p.relative_to(site).as_posix()
+        if name == "_headers" and q["target"] == "W01":
+            continue
+        expected = p.read_bytes()
+        url = "https://" + host + "/" + ("" if name == "index.html" else quote(name, safe="/"))
+        with transport.open(Request(url, headers={"User-Agent": "VF-S03-Pages-Readback/1",
+                            "Cache-Control": "no-cache"}), timeout=25) as response:
+            require(response.status == 200 and response.geturl() == url
+                    and response.read(len(expected) + 1) == expected, "PUBLIC_FILE_BYTES")
+            if name == "index.html":
+                require(response.headers.get("X-Content-Type-Options", "").lower() == "nosniff", "PUBLIC_NOSNIFF")
+                if q["target"] == "W01":
+                    require("noindex" in response.headers.get("X-Robots-Tag", "").lower()
+                            and "default-src 'self'" in response.headers.get("Content-Security-Policy", ""),
+                            "W01_PUBLIC_SECURITY_HEADERS")
+                else:
+                    require(b"noindex" in expected.lower(), "D01_PUBLIC_NOINDEX")
+        count += 1
+    if q["target"] == "D01":
+        require(count == 148, "D01_EXACT_148_FILES")
+    print("ANONYMOUS_HTTPS_EXACT_BYTES=PASS;FILES=" + str(count))
+
+
+def browser_readback(source):
+    q, site = check_handoff()
+    expected = q["source"] if q["target"] == "D01" else q["owning"]
+    require(command("BROWSER_SOURCE", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip()
+            == expected, "BROWSER_OWNING_IDENTITY")
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    env["CI"] = "true"
+    host = q["pages_project"] + ".pages.dev"
+    if q["target"] == "D01":
+        require(command("BROWSER_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip()
+                == q["tree"], "BROWSER_ISSUED_TREE")
+        command("D01_BROWSER_DEPS", ["npm", "ci", "--no-audit", "--no-fund"], cwd=source, env=env)
+        command("D01_CHROMIUM", ["npx", "--no-install", "playwright", "install", "--with-deps", "chromium"],
+                cwd=source, env=env)
+        env.update({"P09_LIVE_SITE": "https://" + host, "P09_VERIFIED_SITE_DIR": str(site),
+                    "P09_ISSUED_REGISTRY": str(source / "registry.json")})
+        command("D01_OWNING_LIVE_BROWSER", ["node", "scripts/verifyCuratedStaticSite.mjs"], cwd=source, env=env)
+    else:
+        command("W01_BROWSER_DEPS", ["npm", "install", "--no-save", "--package-lock=false",
+                "--no-audit", "--no-fund", "playwright@1.65.1"], cwd=source, env=env)
+        command("W01_CHROMIUM", ["npx", "--no-install", "playwright", "install", "--with-deps", "chromium"],
+                cwd=source, env=env)
+        env.update({"P10_PAGES_HOST": host, "NODE_PATH": str(source / "node_modules")})
+        command("W01_OWNING_LIVE_BROWSER", ["node", ".github/scripts/p10-pages-smoke.cjs", "online"],
+                cwd=source, env=env)
+    print("OWNING_ONLINE_BROWSER=PASS")
+
+
+
+if __name__ == "__main__":
+    try:
+        action = sys.argv[1]
+        handlers = {"intake": intake, "probe-intake": probe_intake, "download": prepare_download,
+                    "recheck-authority": recheck_authority, "prove-d01-identity": prove_d01_identity,
+                    "stage": lambda: prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
+                    "handoff": check_handoff, "deploy": deploy, "public-bytes": public_bytes,
+                    "browser": lambda: browser_readback(Path(sys.argv[2]).resolve(strict=True))}
+        require(action in handlers, "BAD_RUNTIME_ACTION")
+        handlers[action]()
+    except Exception as error:
+        # Never print raw exception data, request, account, token, private source or response.
+        print("PAGES_RUNTIME_DENIED:" + type(error).__name__)
+        sys.exit(1)
