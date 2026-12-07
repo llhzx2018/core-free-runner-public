@@ -95,3 +95,14 @@ class FixedControlTest(unittest.TestCase):
             self.assertIn("write-authority",data["jobs"][name]["needs"])
             self.assertIn("AUTHORITY_CHECKED_AT",str(data["jobs"][name]))
         self.assertNotIn("environment",data["jobs"]["write-authority"])
+        # Explicit status checks defeat transitive implicit success() skips;
+        # cancellation and every selected prerequisite must still fail closed.
+        for name in ("deploy", "public-readback", "hourly-apply"):
+            job=data["jobs"][name]
+            self.assertIn("!cancelled()",job["if"])
+            for dep in job["needs"]:
+                self.assertIn("needs."+dep+".result == 'success'",job["if"])
+        final=data["jobs"]["execution-result"]
+        self.assertIn("!cancelled()",final["if"])
+        self.assertEqual(set(final["needs"]),{"admission","readonly","prepare","write-authority","deploy","public-readback","hourly-read","hourly-prepare","hourly-apply"})
+        self.assertNotIn("secrets.",str(final))

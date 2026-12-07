@@ -13,9 +13,9 @@ from urllib.parse import urlencode
 from scripts import pages_runtime as runtime
 from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, owner, require, parse_request
 
-TAG = "vf-pages-control-v1"
+TAG = "vf-pages-control-v2"
 REF = "refs/tags/" + TAG
-RULESET = "VF Pages production control lock v1"
+RULESET = "VF Pages production control lock v2"
 WORKFLOW = "pages-fixed-control.yml"
 PREFIX = "VF-S03-PAGES-FIXED-V1"
 BOT, BOT_ID = "github-actions[bot]", 41898282
