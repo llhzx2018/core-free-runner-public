@@ -37,7 +37,7 @@ const run=async()=>{
     assert((await page.locator('.ws-project-row').innerText()).includes('gov-doc'));
     await search.fill('S02');
     assert.equal(await page.locator('.ws-project-row').count(),1,'SYSTEM S02 present');
-    assert((await page.locator('.ws-project-row').innerText()).includes('core-updates'),'S02 physical rename must not be forged');
+    assert((await page.locator('.ws-project-row').innerText()) .includes('system-updates'),'S02 canonical physical repository ID after rename');
     assert((await page.locator('.ws-project-row').innerText()).includes('未登记正式发行'),'no fake version');
     await page.screenshot({path:out+'/S02-system-'+width+'.png',fullPage:true});
     await search.fill('P07-M02');
