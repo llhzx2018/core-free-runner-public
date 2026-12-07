@@ -8,6 +8,30 @@ from scripts.check_pages_preflight import inspect_workflow
 
 
 class PagesRuntimeTest(unittest.TestCase):
+    def test_d01_module_import_is_not_cli_and_inventory_is_checked(self):
+        import tempfile
+        from scripts.pages_runtime import verify_d01_public_files
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            verifier = root / "verifyPagesAccess.mjs"
+            site = root / "site"
+            site.mkdir()
+            verifier.write_text("""
+if (process.argv[1]?.endsWith('verifyPagesAccess.mjs')) process.exitCode = 2;
+export function publicFiles(site) {
+  if (process.env.CLOUDFLARE_API_TOKEN || process.env.GH_TOKEN) throw Error('bad environment');
+  if (!site.endsWith('/site')) throw Error('bad argument');
+  return ['index.html'];
+}
+""")
+            verify_d01_public_files(verifier, site, {"index.html": b"ok"})
+            with self.assertRaisesRegex(ValueError, "D01_OWNING_PUBLIC_FILES_INVENTORY"):
+                verify_d01_public_files(verifier, site, {"robots.txt": b"wrong"})
+            verifier.write_text("export function publicFiles() { throw Error('unexpected public file'); }")
+            with self.assertRaisesRegex(ValueError, "D01_OWNING_PUBLIC_FILES_FAILED"):
+                verify_d01_public_files(verifier, site, {"index.html": b"ok"})
+
+
     def test_required_branch_protection(self):
         sha = "a"*40
         branch = {"protected": True, "commit": {"sha": sha}, "protection": {"enabled": True,
