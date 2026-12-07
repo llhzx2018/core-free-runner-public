@@ -66,11 +66,38 @@ class PagesReadonlyTargetTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(Denied):
                 project_read("D01", self.account, self.token, Transport(payload))
 
-    def test_missing_source_is_not_direct_upload(self):
+    def test_optional_source_absent_matches_owning_validator(self):
         payload = self.payload()
         del payload["result"]["source"]
-        with self.assertRaises(Denied):
+        result = project_read("D01", self.account, self.token, Transport(payload))
+        self.assertEqual(result["provider_read"], "PASS")
+        self.assertEqual(result["provider_write"], "NOT_TESTED")
+        for field, value in (("name", "other"), ("subdomain", "other.pages.dev"),
+                             ("production_branch", "develop")):
+            bad = self.payload()
+            del bad["result"]["source"]
+            bad["result"][field] = value
+            with self.subTest(field=field), self.assertRaises(Denied):
+                project_read("D01", self.account, self.token, Transport(bad))
+
+    def test_every_non_null_source_is_denied(self):
+        for value in ({}, {"type": "github"}, {"type": "gitlab"}, "", False, [], 0):
+            payload = self.payload()
+            payload["result"]["source"] = value
+            with self.subTest(value=value), self.assertRaises(Denied):
+                project_read("D01", self.account, self.token, Transport(payload))
+
+    def test_identity_diagnostics_do_not_disclose_returned_values(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        payload = self.payload()
+        payload["result"]["name"] = "not-public-returned-value"
+        payload["result"]["source"] = {"config": "private-returned-value"}
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(Denied):
             project_read("D01", self.account, self.token, Transport(payload))
+        self.assertEqual(output.getvalue().strip(),
+                         "PROJECT_IDENTITY_FIELDS:NAME=DENIED;NATIVE_HOST=PASS;MAIN_BRANCH=PASS;SOURCE=NON_NULL")
 
     def test_wrong_target_and_missing_credential_denied_before_request(self):
         transport = Transport(self.payload())

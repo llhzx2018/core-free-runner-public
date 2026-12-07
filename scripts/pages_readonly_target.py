@@ -50,9 +50,21 @@ def _read_project(target, account, token, opener=None):
     except (URLError, TimeoutError, OSError, ValueError, TypeError):
         raise Denied("PROVIDER_READ_FAILED") from None
     p = payload.get("result") if isinstance(payload, dict) else None
-    if not (isinstance(p, dict) and payload.get("success") is True and
-            p.get("name") == slug and p.get("subdomain") == host and
-            p.get("production_branch") == "main" and "source" in p and p["source"] is None):
+    if not isinstance(p, dict) or payload.get("success") is not True:
+        raise Denied("PROJECT_RESPONSE_SHAPE")
+    # Cloudflare Get Project defines source as optional. An omitted field and
+    # explicit JSON null represent no configured source; a non-null value is
+    # never accepted. This matches the existing owning D01 validator.
+    source_state = "ABSENT" if "source" not in p else ("NULL" if p["source"] is None else "NON_NULL")
+    name_ok = p.get("name") == slug
+    host_ok = p.get("subdomain") == host
+    branch_ok = p.get("production_branch") == "main"
+    # Only fixed enum/boolean evidence, never arbitrary returned values or body.
+    print("PROJECT_IDENTITY_FIELDS:NAME=" + ("PASS" if name_ok else "DENIED") +
+          ";NATIVE_HOST=" + ("PASS" if host_ok else "DENIED") +
+          ";MAIN_BRANCH=" + ("PASS" if branch_ok else "DENIED") +
+          ";SOURCE=" + source_state)
+    if not (name_ok and host_ok and branch_ok and source_state in ("NULL", "ABSENT")):
         raise Denied("DIRECT_UPLOAD_TARGET_IDENTITY")
     return p
 
