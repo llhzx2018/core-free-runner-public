@@ -1,0 +1,121 @@
+name: Original issued Pages stage regression (temporary)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths: ['.github/workflows/pages-issued-stage-proof.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    if: github.repository == 'llhzx2018/system-runner-public' && github.actor == 'llhzx2018' && github.event.pull_request.user.login == 'llhzx2018' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'temporary/pages-issued-stage-proof'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: D01
+            repository: llhzx2018/dev-ui
+            source: 06bc93750e8e593f5545c822bd2b98a150bd7a65
+            tree: ff7f107739430c557ece48fb27d76126ee6c4013
+            version: '0.8.4'
+            release: '471795722'
+            asset: '843790773'
+            bytes: '809986'
+            digest: 68ec78a20bbadfbbdf965e0ea4f841f99f00c90eea94c1ba9877a7bedec4254c
+            name: vf-ui-site-v0.8.4.zip
+          - target: W01
+            repository: llhzx2018/site-products
+            source: 6fa5c056057ce1af075f14bd3ecde1645a07fb4e
+            tree: 68c0756d60ea9f1be4f351ce76c94e2e13198c90
+            version: '0.5.0'
+            release: '471969171'
+            asset: '844506683'
+            bytes: '773934'
+            digest: 21f1d0bd1f1556eafd50f9f13b73c3d891e402dd86a79b1c687d88c393d9e517
+            name: vf-app-site-v0.5.0.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0462d35e5b2cdc950773e618f04f1d6ea3516b17
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.16.0'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.source }}
+          path: private-owning
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+      - name: Download exact original assets and verify remote byte identities
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          REPOSITORY: ${{ matrix.repository }}
+          SOURCE: ${{ matrix.source }}
+          TREE: ${{ matrix.tree }}
+          VERSION: ${{ matrix.version }}
+          RELEASE: ${{ matrix.release }}
+          ASSET: ${{ matrix.asset }}
+          BYTES: ${{ matrix.bytes }}
+          DIGEST: ${{ matrix.digest }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          python3 -B - <<'PY'
+          import json,os,subprocess
+          from scripts import pages_runtime as rt
+          from scripts.pages_contract import TARGETS
+          from scripts.pages_release_admission import verify_release_metadata,digest
+          e=os.environ
+          q={k.lower():e[k] for k in ("TARGET","SOURCE","TREE","VERSION","RELEASE","ASSET","BYTES")}
+          q["sha256"]=e["DIGEST"]
+          q.update(zip(("repository","repository_id","pages_project"),TARGETS[q["target"]]))
+          base=rt.repo_path(q["repository"])
+          tag="v"+q["version"]
+          release=rt.gh(base+"/releases/tags/"+tag)
+          verify_release_metadata(q,rt.gh(base),rt.gh(base+"/git/ref/tags/"+tag),rt.gh(base+"/git/commits/"+q["source"]),release)
+          root=rt.ROOT
+          root.mkdir(mode=0o700)
+          private=root/"release"
+          private.mkdir(mode=0o700)
+          names={e["NAME"],"RELEASE_PROVENANCE.json","SHA256SUMS"}
+          if q["target"]=="D01":names.add("vf-ui-registry-v0.8.4.zip")
+          args=["gh","release","download",tag,"--repo",q["repository"],"--dir",str(private)]
+          for n in sorted(names):args+=["--pattern",n]
+          rt.command("EXACT_ORIGINAL_DOWNLOAD",args)
+          assert {p.name for p in private.iterdir()}==names
+          for n in names:
+              rows=[a for a in release["assets"] if a["name"]==n and a["state"]=="uploaded"]
+              data=(private/n).read_bytes()
+              assert len(rows)==1 and rows[0]["size"]==len(data) and rows[0]["digest"]=="sha256:"+digest(data)
+          (root/"request.json").write_text(json.dumps(q))
+          (root/"release-name").write_text(e["NAME"])
+          (root/"release-metadata.json").write_text(json.dumps(release))
+          print("EXACT_ORIGINAL_REMOTE_BYTES=PASS")
+          PY
+      - name: Execute actual stage with no credentials and confirm exact handoff
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${CLOUDFLARE_API_TOKEN:-}${CLOUDFLARE_ACCOUNT_ID:-}"
+          python3 -B -m scripts.pages_runtime stage private-owning
+          python3 -B - <<'PY'
+          import json
+          from scripts.pages_runtime import ROOT,request
+          from scripts.pages_release_admission import verify_handoff,digest
+          raw=(ROOT/"handoff/manifest.json").read_bytes()
+          count=verify_handoff(request(),ROOT/"handoff/site",json.loads(raw),digest(raw))
+          assert count==(148 if request()["target"]=="D01" else 17)
+          print("ORIGINAL_ISSUED_STAGE=PASS;FILES="+str(count)+";PROVIDER_WRITE=NO")
+          PY
+      - name: Private cleanup
+        if: always()
+        run: |
+          rm -rf -- private-owning "$RUNNER_TEMP/s03-pages-run"
+          test ! -e private-owning
+          test ! -e "$RUNNER_TEMP/s03-pages-run"
+          echo PRIVATE_CLEANUP=PASS
