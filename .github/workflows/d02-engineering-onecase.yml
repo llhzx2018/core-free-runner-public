@@ -19,14 +19,18 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.head_ref == 'temporary/d02-exact-engineering-9e0ea1d6'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [sqlite, mysql, mariadb]
     steps:
       - name: Exact private D02 source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: llhzx2018/dev-web
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
-          ref: 120970c372220f8ad01eb381c9b1aa557c4033b7
+          ref: 2d0fa495d52b8262599172d9b77bfc578907250d
           path: private-d02
           persist-credentials: false
           fetch-depth: 0
@@ -36,151 +40,67 @@ jobs:
         run: |
           set -Eeuo pipefail
           set +x
-          test "$(git rev-parse HEAD)" = 120970c372220f8ad01eb381c9b1aa557c4033b7
-          test "$(git rev-parse HEAD^{tree})" = 3e15f4874c26139456e30f2355e62bb67b293a42
+          test "$(git rev-parse HEAD)" = 2d0fa495d52b8262599172d9b77bfc578907250d
+          test "$(git rev-parse HEAD^{tree})" = 225cefb5689d10296a87ad1e460978b12b4bcb3a
           test -z "$(git status --porcelain)"
           echo D02_EXACT_SOURCE_TREE=PASS
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
-          extensions: pdo_sqlite, pdo_mysql, sqlite3, zip, sodium, mbstring, openssl, fileinfo, curl
+          extensions: pdo_sqlite, pdo_mysql, sqlite3, zip, sodium, mbstring, openssl, fileinfo, curl, pcntl, posix
           tools: composer:v2
-      - name: Changed Registry adoption contract only (reuse passed source tests)
+      - name: Native isolated database and media recovery with scoped synthetic database only
         working-directory: private-d02
-        run: |
-          set -Eeuo pipefail
-          set +x
-          python3 -B -m unittest discover -s tests/python -p test_starter_registry.py > "$RUNNER_TEMP/d02-registry-contract.log" 2>&1 || { echo D02_REGISTRY_CONTRACT=FAIL; exit 1; }
-          echo D02_REGISTRY_CONTRACT=PASS
-      - name: Exact S02 source checkout
-        if: always() && steps.identity.outcome == 'success'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: llhzx2018/system-updates
-          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
-          ref: cd6c9e73d13a54ba93f4127258345aed15bee5b4
-          path: private-s02
-          persist-credentials: false
-      - name: Official Laravel upstream exact source
-        if: always() && steps.identity.outcome == 'success'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: laravel/vue-starter-kit
-          ref: 5d9fba99a728cd681fbc5e3a268516a88a2d3f73
-          path: upstream-starter
-          persist-credentials: false
-      - name: Read exact official D01 Registry with existing read capability
-        id: registry
-        if: always() && steps.identity.outcome == 'success'
+        shell: bash
         env:
-          VF_PRIVATE_READ_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          ENGINE: ${{ matrix.engine }}
         run: |
           set -Eeuo pipefail
           set +x
           umask 077
-          export D01_DEST="$RUNNER_TEMP/d02-d01-registry.zip"
-          python3 -B - <<'PY'
-          import hashlib,json,os,urllib.request,urllib.error,urllib.parse
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self,*args,**kwargs): return None
-          op=urllib.request.build_opener(NoRedirect())
-          headers={"Authorization":"Bearer "+os.environ["VF_PRIVATE_READ_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"VF-D02-exact"}
-          base="https://api.github.com/repos/llhzx2018/dev-ui"
-          def get(url,headers,limit):
-              with op.open(urllib.request.Request(url,headers=headers),timeout=30) as f: data=f.read(limit+1)
-              if len(data)>limit: raise ValueError("BOUND")
-              return data
-          try:
-              release=json.loads(get(base+"/releases/tags/v0.8.3",headers,2000000))
-              assert release["draft"] is False and release["prerelease"] is False
-              asset=next(x for x in release["assets"] if x["name"]=="vf-ui-registry-v0.8.3.zip")
-              assert asset["id"]==841198361 and asset["size"]==467429 and asset["digest"]=="sha256:4925110e7fc9de951cfcf035bfe0eeb6cae65633be9498c78800d46993d1d0d0"
-              try:
-                  data=get(base+"/releases/assets/841198361",{**headers,"Accept":"application/octet-stream"},467429)
-              except urllib.error.HTTPError as e:
-                  if e.code not in (301,302,303,307,308): raise
-                  url=e.headers.get("Location","")
-                  p=urllib.parse.urlsplit(url)
-                  assert p.scheme=="https" and p.hostname in ("release-assets.githubusercontent.com","objects.githubusercontent.com") and not p.username and not p.password
-                  data=get(url,{"User-Agent":"VF-D02-exact"},467429)
-              assert len(data)==467429 and hashlib.sha256(data).hexdigest()=="4925110e7fc9de951cfcf035bfe0eeb6cae65633be9498c78800d46993d1d0d0"
-              with open(os.environ["D01_DEST"],"xb") as f: f.write(data)
-              print("D02_OFFICIAL_D01_REGISTRY_BYTES_SHA256=PASS")
-          except urllib.error.HTTPError as e:
-              print("D02_D01_REGISTRY_HTTP_STATUS="+str(e.code))
-              raise SystemExit(1)
-          except Exception:
-              print("D02_D01_REGISTRY_IDENTITY_OR_READ=FAIL")
-              raise SystemExit(1)
-          PY
-      - name: Materialize independent Laravel starter and Registry closure
-        id: materialize
-        if: always() && steps.identity.outcome == 'success' && steps.registry.outcome == 'success'
-        run: |
-          set -Eeuo pipefail
-          set +x
-          umask 077
-          test "$(git -C private-s02 rev-parse HEAD)" = cd6c9e73d13a54ba93f4127258345aed15bee5b4
-          test "$(git -C upstream-starter rev-parse HEAD)" = 5d9fba99a728cd681fbc5e3a268516a88a2d3f73
-          test -z "$(git -C private-d02 status --porcelain)"
-          python3 -B - private-d02/tooling/materialize_starter.py --d02 private-d02 --source 120970c372220f8ad01eb381c9b1aa557c4033b7 --upstream upstream-starter --s02 private-s02 --d01-zip "$RUNNER_TEMP/d02-d01-registry.zip" --d01-source 4c1646487428b42ade62017cbd5c6cc59b462b00 --d01-sha256 4925110e7fc9de951cfcf035bfe0eeb6cae65633be9498c78800d46993d1d0d0 --destination "$RUNNER_TEMP/d02-consumer" <<'PY'
-          import runpy,sys,traceback,pathlib
-          script=sys.argv[1];sys.argv=sys.argv[1:]
-          try: runpy.run_path(script,run_name="__main__")
-          except Exception as exc:
-              frames=traceback.extract_tb(exc.__traceback__)
-              known=[f for f in frames if pathlib.Path(f.filename).name=="materialize_starter.py"]
-              print("D02_STARTER_SOURCE=FAIL;TYPE="+type(exc).__name__+";LINES="+",".join(str(f.lineno) for f in known))
-              raise SystemExit(1)
-          PY
-          echo D02_STARTER_SOURCE=PASS
-      - uses: actions/setup-node@v4
-        if: always() && steps.materialize.outcome == 'success'
-        with:
-          node-version: '22'
-      - name: Actual Laravel dependency resolution, locked install and Vue build
-        id: build
-        if: always() && steps.materialize.outcome == 'success'
-        run: |
-          set -Eeuo pipefail
-          set +x
-          umask 077
-          cd "$RUNNER_TEMP/d02-consumer"
-          composer install --no-interaction --prefer-dist > "$RUNNER_TEMP/d02-composer.log" 2>&1 || { echo D02_LARAVEL_RESOLUTION=FAIL; exit 1; }
-          test -s composer.lock && echo D02_LARAVEL_RESOLUTION=PASS
-          composer install --no-interaction --prefer-dist > "$RUNNER_TEMP/d02-composer-lock.log" 2>&1 || { echo D02_COMPOSER_FROZEN_INSTALL=FAIL; exit 1; }
-          echo D02_COMPOSER_FROZEN_INSTALL=PASS
-          npm install --no-audit --no-fund > "$RUNNER_TEMP/d02-npm.log" 2>&1 || { echo D02_NODE_RESOLUTION=FAIL; exit 1; }
-          test -s package-lock.json && echo D02_NODE_RESOLUTION=PASS
-          npm ci --no-audit --no-fund > "$RUNNER_TEMP/d02-npm-ci.log" 2>&1 || { echo D02_NODE_FROZEN_INSTALL=FAIL; exit 1; }
-          echo D02_NODE_FROZEN_INSTALL=PASS
-          npm run types:check > "$RUNNER_TEMP/d02-typecheck.log" 2>&1 || { echo D02_VUE_TYPECHECK=FAIL; exit 1; }
-          echo D02_VUE_TYPECHECK=PASS
-          npm run build > "$RUNNER_TEMP/d02-vite.log" 2>&1 || { echo D02_VUE_BUILD=FAIL; exit 1; }
-          test -s public/build/manifest.json
-          echo D02_VUE_BUILD=PASS
-          sha256sum composer.lock package-lock.json | sed 's/^/D02_LOCK_SHA256 /'
-      - name: Actual loopback SQLite first install, login and D01 browser
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          set -Eeuo pipefail
-          set +x
-          umask 077
-          python3 -m venv "$RUNNER_TEMP/d02-browser-venv"
-          "$RUNNER_TEMP/d02-browser-venv/bin/pip" install playwright > "$RUNNER_TEMP/d02-pip.log" 2>&1
-          "$RUNNER_TEMP/d02-browser-venv/bin/python" -m playwright install --with-deps chromium > "$RUNNER_TEMP/d02-chromium.log" 2>&1
-          cd "$RUNNER_TEMP/d02-consumer"
-          php -S 127.0.0.1:18765 -t public > "$RUNNER_TEMP/d02-http.log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-          for i in $(seq 1 20); do if curl -fsS http://127.0.0.1:18765/setup >/dev/null; then break; fi; sleep 1; done
-          export VF_TEST_BASE=http://127.0.0.1:18765 VF_TEST_ENGINE=sqlite
-          "$RUNNER_TEMP/d02-browser-venv/bin/python" "$GITHUB_WORKSPACE/private-d02/tests/browser/starter_browser.py" > "$RUNNER_TEMP/d02-browser.log" 2>&1 || { echo D02_SQLITE_BROWSER=FAIL; exit 1; }
-          echo D02_SQLITE_LOOPBACK_BROWSER=PASS
-      - name: Remove private checkouts, Registry, consumer and diagnostic logs
+          log="$RUNNER_TEMP/d02-native-$ENGINE.log"
+          if [ "$ENGINE" = sqlite ]; then
+            php tests/integration/atomic_boot_recovery.php > "$RUNNER_TEMP/d02-atomic.log" 2>&1 || { grep -E '^PASS [a-zA-Z0-9 _-]+$|RuntimeException: [A-Z0-9_]+ in ' "$RUNNER_TEMP/d02-atomic.log" | sed -E 's/(RuntimeException: [A-Z0-9_]+) in .*/\1/' | tail -15; echo D02_SIGKILL_CODE_RECOVERY=FAIL; exit 1; }
+            echo D02_SIGKILL_CODE_RECOVERY=PASS
+          else
+            if [ "$ENGINE" = mysql ]; then
+              IMAGE=mysql:8.4
+              CLIENT=mysql
+              sudo apt-get install -y mysql-client > "$RUNNER_TEMP/d02-client.log" 2>&1 || { echo D02_NATIVE_CLIENT_INSTALL=FAIL; exit 1; }
+            else
+              IMAGE=mariadb:11.4
+              CLIENT=mariadb
+              sudo apt-get install -y mariadb-client > "$RUNNER_TEMP/d02-client.log" 2>&1 || { echo D02_NATIVE_CLIENT_INSTALL=FAIL; exit 1; }
+            fi
+            export VF_D02_SYNTHETIC_ONLY=YES VF_DB_PORT=3307
+            export VF_DB_SOURCE_PASSWORD="$(openssl rand -hex 16)" VF_DB_RESTORE_PASSWORD="$(openssl rand -hex 16)"
+            ROOT_PASSWORD="$(openssl rand -hex 16)"
+            docker run -d --name d02-synthetic-db -p 127.0.0.1:3307:3306 -e MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD" "$IMAGE" > "$RUNNER_TEMP/d02-container.log" 2>&1 || { echo D02_DB_CONTAINER_START=FAIL; exit 1; }
+            trap 'docker rm -f d02-synthetic-db >/dev/null 2>&1 || true' EXIT
+            ready=0
+            for i in $(seq 1 90); do
+              if docker exec -e MYSQL_PWD="$ROOT_PASSWORD" d02-synthetic-db "$CLIENT" -uroot -e "SELECT 1" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 2
+            done
+            test "$ready" = 1 || { echo D02_DB_STARTUP=FAIL; exit 1; }
+            docker exec -i -e MYSQL_PWD="$ROOT_PASSWORD" d02-synthetic-db "$CLIENT" -uroot > "$RUNNER_TEMP/d02-sql-provision.log" 2>&1 <<SQL
+          CREATE DATABASE d02_test_source_one;
+          CREATE DATABASE d02_test_restore_one;
+          CREATE USER 'd02_test_source_one'@'%' IDENTIFIED BY '$VF_DB_SOURCE_PASSWORD';
+          CREATE USER 'd02_test_restore_one'@'%' IDENTIFIED BY '$VF_DB_RESTORE_PASSWORD';
+          GRANT ALL ON d02_test_source_one.* TO 'd02_test_source_one'@'%';
+          GRANT ALL ON d02_test_restore_one.* TO 'd02_test_restore_one'@'%';
+          SQL
+            echo D02_SYNTHETIC_DATABASE_READY=PASS
+          fi
+          php tests/integration/native_backup.php "$ENGINE" > "$log" 2>&1 || { grep -E '^PASS [a-zA-Z0-9 _-]+$|RuntimeException: [A-Z0-9_]+ in ' "$log" | sed -E 's/(RuntimeException: [A-Z0-9_]+) in .*/\1/' | tail -20; echo "D02_NATIVE_SEALED_BACKUP_$ENGINE=FAIL"; exit 1; }
+          grep -E '^NATIVE_BACKUP_RESTORE_PASS (sqlite|mysql|mariadb)$' "$log"
+          echo "D02_NATIVE_SEALED_BACKUP_$ENGINE=PASS"
+      - name: Remove transient private workspaces
         if: always()
         run: |
           set +x
-          rm -rf -- private-d02 private-s02 upstream-starter "$RUNNER_TEMP/d02-consumer" "$RUNNER_TEMP/.d02-consumer-vf-private" "$RUNNER_TEMP/d02-browser-venv" "$RUNNER_TEMP/d02-d01-registry.zip" "$RUNNER_TEMP"/d02-*.log
-          test ! -e private-d02 && test ! -e private-s02 && test ! -e "$RUNNER_TEMP/d02-consumer" && test ! -e "$RUNNER_TEMP/.d02-consumer-vf-private"
+          docker rm -f d02-synthetic-db >/dev/null 2>&1 || true
+          rm -rf -- private-d02 "$RUNNER_TEMP"/d02-*.log
+          test ! -e private-d02
           echo D02_PRIVATE_CLEANUP=PASS
