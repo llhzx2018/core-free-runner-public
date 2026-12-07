@@ -308,7 +308,7 @@ def prepare_download():
     repo = q["repository"]
     base = repo_path(repo)
     release = gh(base + "/releases/tags/v" + q["version"])
-    if q["target"] == "D01":
+    if q["target"] == "D01" and (not q.get("fixed_kind") or all(q.get(k) == v for k,v in D01_EXACT.items())):
         name = verify_d01_adopted_case(q, release)
     else:
         # All other versions/targets retain the normal live PR gate. No 403 fallback.
@@ -419,7 +419,11 @@ def deploy():
     account, token = os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN")
     target = q["target"]
     p = _read_project(target, account, token)
-    deployment_inventory(target, account, token, allow_empty=True)
+    marker = None
+    if q.get("fixed_kind"):
+        require(q["fixed_kind"] == "deploy" and type(q.get("fixed_comment")) is int and q["fixed_comment"] > 0, "FIXED_PROVIDER_REQUEST")
+        marker = "VF-S03-FIXED-OWNER-" + str(q["fixed_comment"])
+    deployment_inventory(target, account, token, allow_empty=True, reject_marker=marker)
     _, old = canonical(p)
     require(old.get("commit_hash") != q["source"], "ALREADY_CANONICAL")
     require(WRANGLER.is_file(), "LOCKED_WRANGLER_MISSING")
@@ -432,7 +436,7 @@ def deploy():
     try:
         command("WRANGLER_UPLOAD", [str(WRANGLER), "pages", "deploy", str(site),
                 "--project-name=" + q["pages_project"], "--branch=main",
-                "--commit-hash=" + q["source"], "--commit-message=VF verified official static release"],
+                "--commit-hash=" + q["source"], "--commit-message=" + (marker or "VF verified official static release")],
                 cwd=work, env=env)
     except Exception:
         print("PROVIDER_WRITE_OUTCOME=UNKNOWN;NO_AUTOMATIC_RETRY_OR_ROLLBACK")
@@ -450,6 +454,8 @@ def deploy():
     actual = metadata.get("commit_hash")
     print("PROVIDER_AFTER_UPLOAD_SOURCE=" + (actual if isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{40}", actual) else "UNKNOWN"))
     deployment = verify_canonical(observed, q["source"])
+    if marker is not None:
+        require(metadata.get("commit_message") == marker, "PROVIDER_OWNER_MARKER_READBACK")
     hosts = deployment_inventory(target, account, token, expected_id=deployment)
     print("PROVIDER_CANONICAL_SOURCE=PASS;DEPLOYMENT=" + deployment + ";NATIVE_HOSTS=" + str(hosts))
 
@@ -480,7 +486,7 @@ def public_bytes():
                 else:
                     require(b"noindex" in expected.lower(), "D01_PUBLIC_NOINDEX")
         count += 1
-    if q["target"] == "D01":
+    if q["target"] == "D01" and q["source"] == D01_EXACT["source"]:
         require(count == 148, "D01_EXACT_148_FILES")
     print("ANONYMOUS_HTTPS_EXACT_BYTES=PASS;FILES=" + str(count))
 
