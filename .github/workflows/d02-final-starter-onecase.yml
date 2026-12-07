@@ -1,4 +1,4 @@
-name: D02 isolated native runtime transfer (onecase)
+name: D02 isolated MySQL native runtime transfer (onecase)
 on:
   pull_request:
     types: [opened, synchronize]
@@ -9,7 +9,7 @@ concurrency:
   group: d02-exact-engineering-onecase
   cancel-in-progress: false
 jobs:
-  native-runtime:
+  mysql-runtime:
     if: >-
       github.repository == 'llhzx2018/system-runner-public' &&
       github.actor == 'llhzx2018' &&
@@ -21,30 +21,51 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Obtain public Debian 13 native runtime packages only
+      - name: Preserve official public MySQL 8.4 native binaries for original artifact local test
         run: |
           set -Eeuo pipefail
-          out="$RUNNER_TEMP/d02-native-runtime"
-          mkdir "$out"
-          docker run --rm -v "$out:/out" debian:13 bash -ceu '
-            apt-get update -qq
-            apt-get install -y --download-only --no-install-recommends php8.4-cli php8.4-fpm php8.4-common php8.4-opcache php8.4-readline php8.4-sqlite3 php8.4-mysql php8.4-zip php8.4-mbstring php8.4-xml php8.4-curl php8.4-intl php8.4-bcmath mariadb-server mariadb-client
-            cp /var/cache/apt/archives/*.deb /out/
+          out="$RUNNER_TEMP/d02-mysql-native"
+          mkdir -m 755 "$out"
+          docker pull mysql:8.4
+          docker image inspect mysql:8.4 --format '{{json .RepoDigests}}' > "$out/IMAGE.json"
+          docker run --rm -v "$out:/out" --entrypoint sh mysql:8.4 -ceu '
+            mkdir -p /out/runtime/bin /out/runtime/lib /out/runtime/share /out/runtime/plugin
+            for exe in mysqld mysql mysqldump mysqladmin my_print_defaults; do
+              p=$(command -v "$exe")
+              cp -L "$p" "/out/runtime/bin/$exe"
+            done
+            mysqld --version > /out/VERSION.txt
+            share=$(find /usr/share -type f -path "*/english/errmsg.sys" -print -quit)
+            test -n "$share"
+            share=$(dirname "$(dirname "$share")")
+            cp -a "$share/." /out/runtime/share/
+            for path in /usr/lib64/mysql/plugin /usr/lib/mysql/plugin /usr/lib/x86_64-linux-gnu/mysql/plugin; do
+              if [ -d "$path" ];then cp -a "$path/." /out/runtime/plugin/;fi
+            done
+            for p in /out/runtime/bin/* /out/runtime/plugin/*.so; do
+              test -f "$p" || continue
+              ldd "$p" 2>/dev/null | awk '"'"'$2=="=>" && $3 ~ /^\// {print $1,$3}'"'"' || true
+            done | sort -u > /out/native-links.txt
+            while read -r name file; do
+              case "$name" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*|libstdc++.so.*|libgcc_s.so.*) continue;; esac
+              cp -L "$file" "/out/runtime/lib/$name"
+            done < /out/native-links.txt
             cd /out
-            sha256sum *.deb > SHA256SUMS
-            for f in *.deb; do dpkg-deb -f "$f" Package Version Architecture | paste -sd " " -; done > PACKAGES.txt
+            tar -czf mysql-native.tar.gz runtime
+            sha256sum mysql-native.tar.gz IMAGE.json VERSION.txt native-links.txt > SHA256SUMS
+            rm -rf runtime
             chmod 644 /out/*
           '
-          echo D02_PUBLIC_NATIVE_RUNTIME_PACKAGES_READY
-      - name: Retain public OS dependency bytes (no private source)
+          echo D02_PUBLIC_MYSQL_NATIVE_RUNTIME_READY
+      - name: Retain public runtime bytes only
         uses: actions/upload-artifact@v4
         with:
-          name: d02-debian13-native-runtime-public-packages
-          path: ${{ runner.temp }}/d02-native-runtime/*
+          name: d02-mysql84-native-runtime-public
+          path: ${{ runner.temp }}/d02-mysql-native/*
           retention-days: 1
           if-no-files-found: error
       - name: Cleanup
         if: always()
         run: |
-          sudo rm -rf "$RUNNER_TEMP/d02-native-runtime"
-          test ! -e "$RUNNER_TEMP/d02-native-runtime"
+          sudo rm -rf "$RUNNER_TEMP/d02-mysql-native"
+          test ! -e "$RUNNER_TEMP/d02-mysql-native"
