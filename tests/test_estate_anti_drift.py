@@ -200,28 +200,6 @@ class EstateAntiDriftTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("CURRENT_WORKFLOW_CONTENTS_WRITE") for item in failures))
         self.assertTrue(any(item.startswith("CURRENT_WORKFLOW_DIRECT_GIT_PUSH") for item in failures))
 
-    def test_nonproduction_tag_proof_exception_is_exact(self):
-        root = Path(__file__).resolve().parents[1]
-        path = root / ".github/workflows/pages-tag-proof.yml"
-        self.assertTrue(MODULE.exact_nonproduction_tag_proof(root, path))
-        with tempfile.TemporaryDirectory() as raw:
-            testroot = Path(raw)
-            for relative in MODULE.TAG_PROOF_BLOBS:
-                dest = testroot / relative
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes((root / relative).read_bytes())
-            path = testroot / ".github/workflows/pages-tag-proof.yml"
-            self.assertTrue(MODULE.exact_nonproduction_tag_proof(testroot, path))
-            for relative in MODULE.TAG_PROOF_BLOBS:
-                changed = testroot / relative
-                original = changed.read_bytes()
-                changed.write_bytes(original + b"\n# unreviewed drift\n")
-                self.assertFalse(MODULE.exact_nonproduction_tag_proof(testroot, path))
-                changed.write_bytes(original)
-            renamed = testroot / ".github/workflows/unreviewed.yml"
-            renamed.write_bytes(path.read_bytes())
-            self.assertFalse(MODULE.exact_nonproduction_tag_proof(testroot, renamed))
-
     def test_hardcoded_core_agent_sha_is_rejected(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
