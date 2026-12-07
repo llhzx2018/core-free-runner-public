@@ -41,3 +41,17 @@ PUBLIC-SAFE BOUNDARY: LOCKED
 TEMP WORKFLOW CLEANUP CONTRACT: LOCKED
 PRODUCT BLOCK: NONE
 ```
+
+
+## SYS03 Pages adoption gate
+
+S03_PAGES_EXECUTION_ADOPTED=YES
+
+| Gate | Acceptance |
+|---|---|
+| Trusted main | Actual PR-only protected main, no administrator bypass, no force push/deletion, required check bound to GitHub Actions, independent Owner exact SHA/Tree review. A candidate-owned check cannot approve its own changes. |
+| Production Environment | Actual only main, no administrator bypass, exactly existing Cloudflare Secret scope, independent Owner GitHub Environment approval; no untrusted ref or ordinary test attaches Environment. |
+| Identity | Exact merged owning/GOV/S03 current, actual formal Release/Tag/Source/Tree/asset/bytes; D01 #67 narrowly adopted exact Git graph with 403 still denied; other requests retain actual PR API gate. |
+| GET-only probe | Trusted exact main, fresh created Owner comment, first unique run, fixed project, actual successful read-only Provider proof before production GO. |
+| Production | Separate version-specific fresh exact one-time Owner GO, approved public compiled handoff only, locked toolchain, no private credential in provider job, exact canonical source and native deployment inventory, anonymous all-file bytes/security and actual owning browser proof. |
+| Failure | No retry of security denial or provider write; classify actual observed source/unknown, no auto rollback. |

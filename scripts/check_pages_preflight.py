@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 import json
 import re
@@ -12,6 +13,10 @@ from pathlib import Path
 import yaml
 
 RESERVED = ("cloudflare-pages-production", "cloudflare_account_id", "cloudflare_api_token")
+# Exact reviewed dedicated workflow Git blobs. Candidate lint is not independent
+# merge review; protected Environment Owner review remains the independent barrier.
+DEDICATED = {"pages-owner-deploy.yml": "9a0f11e40913a0f3814bfd247f7a765cd3be2e4e",
+             "pages-readonly-probe.yml": "78b39a5d06f3d2e68ced28e9d8913e19dd67b1bd"}
 # Support direct execution by existing CI as well as module imports.
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,12 +42,16 @@ StrictLoader.add_constructor("tag:yaml.org,2002:map", mapping)
 
 
 def inspect_workflow(path):
-    raw = path.read_text(encoding="utf-8")
+    payload = path.read_bytes()
+    raw = payload.decode("utf-8")
+    exact = path.name in DEDICATED and hashlib.sha1(b"blob " + str(len(payload)).encode() + b"\0" + payload).hexdigest() == DEDICATED[path.name]
     data = yaml.load(raw, Loader=StrictLoader)
     require(isinstance(data, dict), "WORKFLOW_MAPPING")
     # Pre-adoption is deliberately LOCKED: no actual workflow can reference
     # the environment or either production credential, even by quoted names.
-    failures = ["RESERVED_PAGES_REFERENCE"] if any(x in raw.casefold() for x in RESERVED) else []
+    failures = ["RESERVED_PAGES_REFERENCE"] if not exact and any(x in raw.casefold() for x in RESERVED) else []
+    if path.name in DEDICATED and not exact:
+        failures.append("DEDICATED_WORKFLOW_BLOB_DRIFT")
     on = data.get("on", {})
     if isinstance(on, str):
         triggers = [on]
@@ -61,7 +70,7 @@ def inspect_workflow(path):
         # A computed name can select the reserved environment without its literal name.
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_. /-]+", name):
             failures.append("DYNAMIC_OR_UNKNOWN_ENVIRONMENT")
-        elif name.casefold() == RESERVED[0]:
+        elif name.casefold() == RESERVED[0] and not exact:
             failures.append("RESERVED_PAGES_ENVIRONMENT")
     write_surface = bool(re.search(
         r"(?i)(?:\bcontents\s*:\s*write|\bactions\s*:\s*write|\bwrite-all\b|"
@@ -82,8 +91,11 @@ def audit(root):
             # Do not echo YAML, event payloads, exceptions or potential secrets.
             records[path.name] = {"triggers": [], "write_surface_hint": False,
                                   "failures": ["WORKFLOW_PARSE_DENIED"]}
+    for name in DEDICATED:
+        if name not in records:
+            records[name] = {"triggers": [], "write_surface_hint": False, "failures": ["DEDICATED_WORKFLOW_MISSING"]}
     return {
-        "phase": "PRE_ADOPTION_LOCKED",
+        "phase": "EXACT_DEDICATED_CANDIDATE",
         "workflow_count": len(paths),
         "trigger_counts": {event: sum(event in x["triggers"] for x in records.values())
                            for event in ("push", "pull_request", "pull_request_target",

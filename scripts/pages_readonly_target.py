@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
+from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
@@ -55,6 +57,84 @@ def _read_project(target, account, token, opener=None):
     return p
 
 
+def deployment_inventory(target, account, token, expected_id=None, allow_empty=False):
+    slug = TARGETS.get(target)
+    if not slug or not re.fullmatch(r"[0-9a-fA-F]{32}", account or "") or not token:
+        raise Denied("FIXED_PROJECT_OR_CREDENTIAL_MISSING")
+    host = slug + ".pages.dev"
+    base = f"https://api.cloudflare.com/client/v4/accounts/{account}/pages/projects/{slug}/deployments"
+    transport = build_opener(NoRedirect())
+    seen, hosts = set(), set()
+    expected_total = None
+
+    def native_host(raw, alias=False):
+        if not isinstance(raw, str):
+            raise Denied("NATIVE_DEPLOYMENT_URL")
+        u = urlsplit(raw if "://" in raw else "https://" + raw)
+        if alias and u.hostname and not u.hostname.endswith(".pages.dev"):
+            return
+        if u.scheme != "https" or u.username or u.password or u.port or not u.hostname:
+            raise Denied("NATIVE_DEPLOYMENT_URL")
+        if alias and u.hostname == host:
+            return
+        if not u.hostname.endswith("." + host):
+            raise Denied("NATIVE_DEPLOYMENT_HOST")
+        hosts.add(u.hostname)
+
+    for page in range(1, 101):
+        url = base + ("" if page == 1 else "?page=" + str(page))
+        request = Request(url, method="GET", headers={"Authorization": "Bearer " + token,
+                          "Accept": "application/json", "User-Agent": "VF-S03-Pages-readonly/1"})
+        try:
+            with transport.open(request, timeout=20) as response:
+                if response.status != 200 or response.geturl() != url:
+                    raise Denied("DEPLOYMENT_LIST_RESPONSE")
+                raw = response.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
+                raise Denied("DEPLOYMENT_LIST_TOO_LARGE")
+            payload = json.loads(raw)
+        except HTTPError as error:
+            raise Denied("PROVIDER_HTTP_" + str(error.code)) from None
+        except (URLError, TimeoutError, OSError, ValueError, TypeError):
+            raise Denied("DEPLOYMENT_LIST_READ_FAILED") from None
+        rows = payload.get("result")
+        info = payload.get("result_info") or {}
+        if payload.get("success") is not True or not isinstance(rows, list):
+            raise Denied("DEPLOYMENT_LIST_SHAPE")
+        if info.get("page") is not None and int(info["page"]) != page:
+            raise Denied("DEPLOYMENT_LIST_PAGE")
+        if info.get("total_count") is not None:
+            total = int(info["total_count"])
+            if total < 0 or (expected_total is not None and total != expected_total):
+                raise Denied("DEPLOYMENT_LIST_DRIFT")
+            expected_total = total
+        for row in rows:
+            identity = row.get("id")
+            if not isinstance(identity, str) or identity in seen:
+                raise Denied("DEPLOYMENT_ID_DUPLICATE")
+            seen.add(identity)
+            native_host(row.get("url"))
+            for alias in row.get("aliases") or []:
+                native_host(alias, alias=True)
+        if expected_total is not None and len(seen) > expected_total:
+            raise Denied("DEPLOYMENT_LIST_COUNT")
+        if info.get("total_pages") is not None:
+            last = page >= int(info["total_pages"])
+        elif expected_total is not None:
+            last = len(seen) == expected_total
+        else:
+            last = not info.get("per_page") or len(rows) < int(info["per_page"])
+        if last:
+            if (expected_total is not None and len(seen) != expected_total) or (not hosts and not allow_empty):
+                raise Denied("DEPLOYMENT_LIST_INCOMPLETE")
+            if expected_id is not None and expected_id not in seen:
+                raise Denied("CANONICAL_NOT_IN_PROVIDER_LIST")
+            return len(hosts)
+        if not rows:
+            raise Denied("DEPLOYMENT_LIST_INCOMPLETE")
+    raise Denied("DEPLOYMENT_LIST_PAGE_BOUND")
+
+
 def project_read(target, account, token, opener=None):
     _read_project(target, account, token, opener)
     slug = TARGETS[target]
@@ -63,12 +143,16 @@ def project_read(target, account, token, opener=None):
 
 
 def main():
-    # Deliberately not wired to any active workflow during PRE_ADOPTION_LOCKED.
+    # Only the dedicated protected-main probe may inject provider credentials.
     try:
         account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
         token = os.environ.get("CLOUDFLARE_API_TOKEN")
-        results = [project_read(target, account, token) for target in TARGETS]
-        print(json.dumps(results, sort_keys=True))
+        if len(sys.argv) != 2 or sys.argv[1] not in TARGETS:
+            raise Denied("FIXED_PROJECT_REQUIRED")
+        target = sys.argv[1]
+        result = project_read(target, account, token)
+        result["native_deployment_hosts"] = deployment_inventory(target, account, token, allow_empty=True)
+        print(json.dumps(result, sort_keys=True))
         return 0
     except Denied as error:
         print("PAGES_READONLY_DENIED:" + str(error))

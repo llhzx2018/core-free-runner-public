@@ -42,7 +42,7 @@ def parse_request(body):
     return result
 
 
-def validate_event(event, context, live_comment, now, designated_pr):
+def validate_event(event, context, live_comment, now, designated_pr, parser=parse_request):
     """Pure admission fixture; caller must independently obtain authoritative live data.
     A successful fixture is NOT deployment authority or proof of platform protection.
     """
@@ -70,8 +70,14 @@ def validate_event(event, context, live_comment, now, designated_pr):
     except (KeyError, TypeError, ValueError, AttributeError):
         raise ValueError("STALE") from None
     require(0 <= age <= 3600, "STALE")
-    result = parse_request(comment.get("body"))
+    result = parser(comment.get("body"))
     require(context.get("sha") == result["control"] and
             context.get("live_main") == result["control"], "TRUSTED_EXACT_MAIN")
     return result
 
+
+
+def parse_probe(body):
+    match = re.fullmatch(r"VF-S03-PAGES-READONLY-V1 TARGET=(D01|W01) CONTROL=([a-f0-9]{40})", body) if isinstance(body, str) else None
+    require(match, "EXACT_READONLY_REQUEST")
+    return {"target": match[1], "control": match[2]}

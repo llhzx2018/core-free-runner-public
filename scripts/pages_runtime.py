@@ -16,13 +16,14 @@ import sys
 from urllib.parse import urlencode, quote
 from urllib.request import Request, build_opener
 
-from scripts.pages_contract import REPO, REPO_ID, OWNER, TARGETS, require, validate_event
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, require, validate_event, parse_probe
 from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
                                              verify_handoff, verify_release, verify_release_metadata)
-from scripts.pages_readonly_target import _read_project, NoRedirect
+from scripts.pages_readonly_target import _read_project, deployment_inventory, NoRedirect
 
 ROOT = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "s03-pages-run"
 WORKFLOW = "pages-owner-deploy.yml"
+PROBE_WORKFLOW = "pages-readonly-probe.yml"
 CONTROL_PR = 4764
 SECURITY_CHECK = "S03 Pages Security Required"
 GOV = "llhzx2018/gov-doc"
@@ -81,8 +82,8 @@ def require_branch(branch, sha):
                     for x in checks.get("checks", [])), "REQUIRED_BRANCH_PROTECTION")
 
 
-def unique_run(runs, run_id, comment_id):
-    title = "VF-S03-PAGES-V1 comment-" + str(comment_id)
+def unique_run(runs, run_id, comment_id, title_prefix="VF-S03-PAGES-V1"):
+    title = title_prefix + " comment-" + str(comment_id)
     require(runs.get("total_count", 101) <= 100, "RUN_INVENTORY_INCOMPLETE")
     matched = [r for r in runs.get("workflow_runs", []) if r.get("display_title") == title]
     require(len(matched) == 1 and matched[0].get("id") == run_id
@@ -90,34 +91,91 @@ def unique_run(runs, run_id, comment_id):
             "SINGLE_COMMENT_RUN")
 
 
-def intake():
+def trusted_context(workflow):
     e = os.environ
     event = json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
     sha = e["GITHUB_SHA"]
-    require(e.get("GITHUB_WORKFLOW_REF") == REPO + "/.github/workflows/" + WORKFLOW + "@refs/heads/main"
+    require(e.get("GITHUB_WORKFLOW_REF") == REPO + "/.github/workflows/" + workflow + "@refs/heads/main"
             and e.get("GITHUB_WORKFLOW_SHA") == sha, "TRUSTED_WORKFLOW")
     branch = gh(repo_path(REPO) + "/branches/main")
     require_branch(branch, sha)
     require(command("LOCAL_CONTROL", ["git", "rev-parse", "HEAD"]).decode().strip() == sha,
             "CONTROL_CHECKOUT")
     pr = gh(repo_path(REPO) + "/pulls/" + str(CONTROL_PR))
-    require(pr.get("merged") is True and pr.get("base", {}).get("ref") == "main", "CONTROL_ADOPTION")
-    require("S03_PAGES_EXECUTION_ADOPTED=YES" in
-            (REPO_ROOT / "docs/authority/CURRENT.md").read_text().splitlines(),
-            "S03_ADOPTION_NOT_EFFECTIVE")
+    merged = pr.get("merge_commit_sha")
+    require(pr.get("merged") is True and pr.get("base", {}).get("ref") == "main"
+            and pr["base"].get("repo", {}).get("id") == REPO_ID
+            and isinstance(merged, str) and re.fullmatch(r"[a-f0-9]{40}", merged), "CONTROL_ADOPTION")
+    require_ancestor(REPO, merged, sha)
+    for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md"):
+        require("S03_PAGES_EXECUTION_ADOPTED=YES" in
+                (REPO_ROOT / path).read_text().splitlines(), "S03_ADOPTION_NOT_EFFECTIVE")
     comment = event.get("comment", {})
     require(type(comment.get("id")) is int and comment["id"] > 0, "COMMENT_ID")
     live = gh(repo_path(REPO) + "/issues/comments/" + str(comment["id"]))
-    q = validate_event(event, {
-        "repository": e.get("GITHUB_REPOSITORY"), "repository_id": int(e["GITHUB_REPOSITORY_ID"]),
-        "event_name": e.get("GITHUB_EVENT_NAME"), "ref": e.get("GITHUB_REF"),
-        "run_attempt": int(e["GITHUB_RUN_ATTEMPT"]), "actor": e.get("GITHUB_ACTOR"),
-        "triggering_actor": e.get("GITHUB_TRIGGERING_ACTOR"),
-        "sha": sha, "live_main": branch["commit"]["sha"]}, live,
-        datetime.now(timezone.utc), CONTROL_PR)
+    ctx = {"repository": e.get("GITHUB_REPOSITORY"), "repository_id": int(e["GITHUB_REPOSITORY_ID"]),
+           "event_name": e.get("GITHUB_EVENT_NAME"), "ref": e.get("GITHUB_REF"),
+           "run_attempt": int(e["GITHUB_RUN_ATTEMPT"]), "actor": e.get("GITHUB_ACTOR"),
+           "triggering_actor": e.get("GITHUB_TRIGGERING_ACTOR"),
+           "sha": sha, "live_main": branch["commit"]["sha"]}
+    return event, live, ctx
+
+
+def check_single_comment(event, workflow, prefix):
+    comment = event["comment"]
     query = urlencode({"event": "issue_comment", "created": ">=" + comment["created_at"], "per_page": 100})
-    runs = gh(repo_path(REPO) + "/actions/workflows/" + WORKFLOW + "/runs?" + query)
-    unique_run(runs, int(e["GITHUB_RUN_ID"]), comment["id"])
+    runs = gh(repo_path(REPO) + "/actions/workflows/" + workflow + "/runs?" + query)
+    unique_run(runs, int(os.environ["GITHUB_RUN_ID"]), comment["id"], prefix)
+
+
+def probe_intake():
+    event, live, ctx = trusted_context(PROBE_WORKFLOW)
+    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR, parser=parse_probe)
+    check_single_comment(event, PROBE_WORKFLOW, "VF-S03-PAGES-READONLY-V1 " + q["target"])
+    put_output("target", q["target"])
+    print("OWNER_EXACT_READONLY_MAIN=PASS;PROVIDER_WRITE=NO")
+
+
+def valid_probe_run(run, q):
+    return (run.get("head_sha") == q["control"] and run.get("event") == "issue_comment"
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and run.get("run_attempt") == 1 and run.get("actor", {}).get("id") == OWNER_ID
+            and run.get("triggering_actor", {}).get("id") == OWNER_ID
+            and re.fullmatch("VF-S03-PAGES-READONLY-V1 " + q["target"] + r" comment-[1-9][0-9]*",
+                             run.get("display_title", "")) is not None)
+
+
+def require_probe(q):
+    base = repo_path(REPO)
+    query = urlencode({"event": "issue_comment", "status": "success", "head_sha": q["control"], "per_page": 100})
+    runs = gh(base + "/actions/workflows/" + PROBE_WORKFLOW + "/runs?" + query)
+    require(runs.get("total_count", 101) <= 100, "PROBE_INVENTORY_INCOMPLETE")
+    for run in runs.get("workflow_runs", []):
+        if not valid_probe_run(run, q):
+            continue
+        run_id = run.get("id")
+        require(type(run_id) is int and run_id > 0, "PROBE_RUN_ID")
+        jobs = gh(base + "/actions/runs/" + str(run_id) + "/attempts/1/jobs")
+        matched = [j for j in jobs.get("jobs", []) if j.get("name") == "S03 Cloudflare GET-only"
+                   and j.get("conclusion") == "success"]
+        if len(matched) != 1:
+            continue
+        steps = matched[0].get("steps", [])
+        if all(any(s.get("name") == name and s.get("conclusion") == "success" for s in steps)
+               for name in ("Verify fresh exact Owner main read-only authorization",
+                            "Only GET fixed Cloudflare project")):
+            print("EXACT_MAIN_PROVIDER_READONLY_PROBE=PASS;RUN=" + str(run_id))
+            return
+    deny("EXACT_MAIN_PROVIDER_READONLY_PROBE_REQUIRED")
+
+
+def intake():
+    event, live, ctx = trusted_context(WORKFLOW)
+    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR)
+    if q["target"] == "D01":
+        require_d01_exact(q)
+    check_single_comment(event, WORKFLOW, "VF-S03-PAGES-V1")
+    require_probe(q)
     ROOT.mkdir(mode=0o700, parents=False, exist_ok=True)
     path = ROOT / "request.json"
     if path.exists():
@@ -219,7 +277,7 @@ def prove_d01_identity():
     verify_d01_adopted_case(q, release)
 
 
-def prepare_download():
+def recheck_authority():
     q = request()
     repo = q["repository"]
     base = repo_path(repo)
@@ -240,6 +298,15 @@ def prepare_download():
             require(gh(base + "/actions/workflows/sync.yml/runs?" +
                        urlencode({"status": status, "per_page": 1})).get("total_count") == 0,
                     "W01_NATIVE_WRITER_ACTIVE")
+    require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
+    print("LIVE_EXACT_GOV_AND_OWNING=PASS")
+
+
+def prepare_download():
+    recheck_authority()
+    q = request()
+    repo = q["repository"]
+    base = repo_path(repo)
     release = gh(base + "/releases/tags/v" + q["version"])
     if q["target"] == "D01":
         name = verify_d01_adopted_case(q, release)
@@ -339,6 +406,7 @@ def canonical(p):
 def verify_canonical(p, source):
     d, meta = canonical(p)
     require(d.get("environment") == "production" and (d.get("latest_stage") or {}).get("status") == "success"
+            and d.get("is_skipped") is False and (d.get("deployment_trigger") or {}).get("type") == "ad_hoc"
             and meta.get("branch") == "main" and meta.get("commit_hash") == source,
             "PROVIDER_CANONICAL_SOURCE")
     deployment = d.get("id")
@@ -351,6 +419,7 @@ def deploy():
     account, token = os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN")
     target = q["target"]
     p = _read_project(target, account, token)
+    deployment_inventory(target, account, token, allow_empty=True)
     _, old = canonical(p)
     require(old.get("commit_hash") != q["source"], "ALREADY_CANONICAL")
     require(WRANGLER.is_file(), "LOCKED_WRANGLER_MISSING")
@@ -381,7 +450,8 @@ def deploy():
     actual = metadata.get("commit_hash")
     print("PROVIDER_AFTER_UPLOAD_SOURCE=" + (actual if isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{40}", actual) else "UNKNOWN"))
     deployment = verify_canonical(observed, q["source"])
-    print("PROVIDER_CANONICAL_SOURCE=PASS;DEPLOYMENT=" + deployment)
+    hosts = deployment_inventory(target, account, token, expected_id=deployment)
+    print("PROVIDER_CANONICAL_SOURCE=PASS;DEPLOYMENT=" + deployment + ";NATIVE_HOSTS=" + str(hosts))
 
 
 def public_bytes():
@@ -410,6 +480,8 @@ def public_bytes():
                 else:
                     require(b"noindex" in expected.lower(), "D01_PUBLIC_NOINDEX")
         count += 1
+    if q["target"] == "D01":
+        require(count == 148, "D01_EXACT_148_FILES")
     print("ANONYMOUS_HTTPS_EXACT_BYTES=PASS;FILES=" + str(count))
 
 
@@ -445,7 +517,8 @@ def browser_readback(source):
 if __name__ == "__main__":
     try:
         action = sys.argv[1]
-        handlers = {"intake": intake, "download": prepare_download, "prove-d01-identity": prove_d01_identity,
+        handlers = {"intake": intake, "probe-intake": probe_intake, "download": prepare_download,
+                    "recheck-authority": recheck_authority, "prove-d01-identity": prove_d01_identity,
                     "stage": lambda: prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
                     "handoff": check_handoff, "deploy": deploy, "public-bytes": public_bytes,
                     "browser": lambda: browser_readback(Path(sys.argv[2]).resolve(strict=True))}

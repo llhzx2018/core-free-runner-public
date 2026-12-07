@@ -2,7 +2,9 @@ import unittest
 from pathlib import Path
 import yaml
 from scripts.check_pages_preflight import StrictLoader
-from scripts.pages_runtime import require_branch, unique_run, verify_canonical, require_d01_exact, D01_EXACT
+from scripts.pages_runtime import require_branch, unique_run, verify_canonical, require_d01_exact, D01_EXACT, valid_probe_run
+from scripts.pages_contract import parse_probe
+from scripts.check_pages_preflight import inspect_workflow
 
 
 class PagesRuntimeTest(unittest.TestCase):
@@ -30,8 +32,8 @@ class PagesRuntimeTest(unittest.TestCase):
     def test_canonical_source(self):
         sha = "a"*40
         p = {"canonical_deployment": {"id": "fixture-123", "environment": "production",
-             "latest_stage": {"status": "success"},
-             "deployment_trigger": {"metadata": {"commit_hash": sha, "branch": "main"}}}}
+             "latest_stage": {"status": "success"}, "is_skipped": False,
+             "deployment_trigger": {"type": "ad_hoc", "metadata": {"commit_hash": sha, "branch": "main"}}}}
         self.assertEqual(verify_canonical(p, sha), "fixture-123")
         with self.assertRaises(ValueError):
             verify_canonical(p, "b"*40)
@@ -40,15 +42,17 @@ class PagesRuntimeTest(unittest.TestCase):
             verify_canonical(p, sha)
 
 
-    def test_locked_template_isolated_credentials(self):
+    def test_dedicated_workflow_isolated_credentials(self):
         root = Path(__file__).resolve().parents[1]
-        p = root / "ops/pages/pages-owner-deploy.yml"
+        p = root / ".github/workflows/pages-owner-deploy.yml"
         data = yaml.load(p.read_text(), Loader=StrictLoader)
         self.assertEqual(set(data["on"]), {"issue_comment"})
         self.assertEqual(data["on"]["issue_comment"]["types"], ["created"])
         self.assertEqual(set(data["jobs"]), {"prepare", "deploy", "public-readback"})
         for name, job in data["jobs"].items():
-            self.assertEqual(job["if"], "$" + "{{ false }}")
+            self.assertIn("refs/heads/main", job["if"])
+            self.assertIn("github.run_attempt == 1", job["if"])
+            self.assertIn("github.event.issue.number == 4764", job["if"])
             if name != "deploy":
                 self.assertNotIn("environment", job)
                 self.assertNotIn("CLOUDFLARE_", str(job))
@@ -61,13 +65,14 @@ class PagesRuntimeTest(unittest.TestCase):
             for step in job["steps"]:
                 if "uses" in step:
                     self.assertRegex(step["uses"], r"^[^@]+@[a-f0-9]{40}$")
-        self.assertFalse((root / ".github/workflows/pages-owner-deploy.yml").exists())
+        self.assertEqual(inspect_workflow(p)["failures"], [])
 
-    def test_locked_readonly_probe_has_no_upload(self):
-        p = Path(__file__).resolve().parents[1] / "ops/pages/pages-readonly-probe.yml"
+    def test_dedicated_readonly_probe_has_no_upload(self):
+        p = Path(__file__).resolve().parents[1] / ".github/workflows/pages-readonly-probe.yml"
         data = yaml.load(p.read_text(), Loader=StrictLoader)
         job = data["jobs"]["readonly"]
-        self.assertEqual(job["if"], "$" + "{{ false }}")
+        self.assertIn("refs/heads/main", job["if"])
+        self.assertIn("VF-S03-PAGES-READONLY-V1 ", job["if"])
         self.assertEqual(job["environment"], "cloudflare-pages-production")
         self.assertNotIn("wrangler", p.read_text().lower())
         self.assertNotIn("VF_PRIVATE_READ_TOKEN", p.read_text())
@@ -80,3 +85,26 @@ class PagesRuntimeTest(unittest.TestCase):
                 require_d01_exact({**D01_EXACT, key: str(value) + "changed"})
         with self.assertRaises(ValueError):
             require_d01_exact({})
+
+
+    def test_readonly_exact_target_and_successful_main_run(self):
+        sha = "e" * 40
+        q = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha)
+        self.assertEqual(q["target"], "D01")
+        with self.assertRaises(ValueError):
+            parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha + " ACTION=deploy")
+        run = {"head_sha": sha, "event": "issue_comment", "status": "completed", "conclusion": "success",
+               "run_attempt": 1, "actor": {"id": 211045687}, "triggering_actor": {"id": 211045687},
+               "display_title": "VF-S03-PAGES-READONLY-V1 D01 comment-1"}
+        self.assertTrue(valid_probe_run(run, q))
+        for patch in ({"head_sha": "f"*40}, {"conclusion": "failure"}, {"run_attempt": 2},
+                      {"display_title": "VF-S03-PAGES-READONLY-V1 W01 comment-1"}):
+            self.assertFalse(valid_probe_run({**run, **patch}, q))
+
+    def test_dedicated_workflow_tampering_is_denied(self):
+        import tempfile
+        original = Path(__file__).resolve().parents[1] / ".github/workflows/pages-readonly-probe.yml"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / original.name
+            path.write_bytes(original.read_bytes() + b"\n# unreviewed modification\n")
+            self.assertIn("DEDICATED_WORKFLOW_BLOB_DRIFT", inspect_workflow(path)["failures"])
