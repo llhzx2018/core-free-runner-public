@@ -295,8 +295,8 @@ def verify_infra_authority(authority: dict) -> list[str]:
 # Do not generalize to a deployment, release, main write, or arbitrary ref.
 # Remove this temporary permission exception after the actual proof is closed.
 TAG_PROOF_BLOBS = {
-    ".github/workflows/pages-tag-proof.yml": "25f121f2e6a95abe6d403e6cee5d5e0f4175f2f0",
-    "scripts/pages_tag_control.py": "9e15ef71adbfd56d4b0e90b769ac06d22fe31355",
+    ".github/workflows/pages-tag-proof.yml": "f69b2660963943fecc0df8b15f7c8932a8f31cc6",
+    "scripts/pages_tag_control.py": "86eec203bfe8acf325e9d6624511a6e96e99e88a",
     "scripts/pages_contract.py": "90759e06a5c3e760e5f5bc26a4d2524cefc79cec",
 }
 

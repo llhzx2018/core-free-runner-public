@@ -4,7 +4,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from scripts.pages_tag_control import (parse, fresh, rule_identity, actual_tag, same_tree,
     single_run, exact_run, title, PREFIX, TAG, REF, CANARY_REF, RULESET, BASE,
-    WORKFLOW, REPO, REPO_ID, OWNER, OWNER_ID, BOT, BOT_ID)
+    WORKFLOW, REPO, REPO_ID, OWNER, OWNER_ID, BOT, BOT_ID,
+    PROOF_SOURCE, PROOF_TREE, mutation_args, rule_rejected)
 
 SHA, TREE = "a"*40, "b"*40
 NOW = datetime(2026, 12, 7, 6, 0, tzinfo=timezone.utc)
@@ -70,9 +71,35 @@ class TagProofTest(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError): check({**r,**patch})
         for rows in ([],[r,{**r,"id":10}],[{**r,"run_attempt":2}]):
             with self.assertRaises(ValueError): single_run({"total_count":len(rows),"workflow_runs":rows},9,r["display_title"])
+    def test_native_git_only_fixed_nonproduction_refs(self):
+        src = "c"*40
+        for label, tail in (("CREATE", src+":"+CANARY_REF), ("UPDATE", src+":"+REF),
+                            ("DELETE", ":"+REF)):
+            args = mutation_args(label, src)
+            self.assertEqual(args[-1], tail)
+            self.assertEqual(args[-2], "https://github.com/"+REPO+".git")
+            self.assertNotIn("refs/heads/main", args)
+            if label != "CREATE":
+                self.assertIn("--force-with-lease="+REF+":"+PROOF_SOURCE, args)
+        for label in ("deploy", "main", "RELEASE"):
+            with self.assertRaises(ValueError): mutation_args(label, src)
+        for src in (PROOF_SOURCE, "main", "x;command"):
+            with self.assertRaises(ValueError): mutation_args("CREATE", src)
+
+    def test_actual_rule_diagnostic_not_generic_denial(self):
+        for label, ref in (("CREATE", CANARY_REF), ("UPDATE", REF), ("DELETE", REF)):
+            diagnostic = b"remote: error: GH013: Repository rule violations found for " + ref.encode() + b"\n! [remote rejected]"
+            self.assertTrue(rule_rejected(1, diagnostic, label))
+            self.assertFalse(rule_rejected(0, diagnostic, label))
+            self.assertFalse(rule_rejected(1, b"HTTP 422", label))
+            self.assertFalse(rule_rejected(1, b"[remote rejected] stale lease "+ref.encode(), label))
+            self.assertFalse(rule_rejected(1, b"GH013 [remote rejected] refs/heads/main", label))
+            self.assertFalse(rule_rejected(1, b"GH013 "+ref.encode(), label))
+
     def test_proof_workflow_never_mounts_provider(self):
         raw=(Path(__file__).resolve().parents[1]/".github/workflows/pages-tag-proof.yml").read_text()
         for forbidden in ("environment:", "secrets.", "CLOUDFLARE_", "VF_PRIVATE_READ_TOKEN", "VF_RELEASE_WRITE_TOKEN"):
             self.assertNotIn(forbidden,raw)
-        self.assertEqual(raw.count("contents: write"),2)
+        self.assertEqual(raw.count("contents: write"),1)
+        self.assertNotIn("create-tag:",raw)
         self.assertEqual(raw.count("actions: write"),1)
