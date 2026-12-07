@@ -26,12 +26,16 @@ BASE = "repos/" + REPO
 def parse(body):
     require(isinstance(body, str), "FIXED_REQUEST_SHAPE")
     if body.startswith(PREFIX + " TARGET="):
-        q = parse_request("VF-S03-PAGES-V1" + body[len(PREFIX):])
+        match = re.fullmatch(r"(.+) PROBE=([1-9][0-9]{0,19})", body)
+        require(match is not None, "FIXED_PROBE_RUN_REQUIRED")
+        q = parse_request("VF-S03-PAGES-V1" + match[1][len(PREFIX):])
+        q["probe_run"] = int(match[2])
         return "deploy", q
-    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE) TARGET=(D01|W01) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
+    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
     require(m is not None, "FIXED_REQUEST")
     q = dict(zip(("target", "gov", "owning", "control"), m.groups()[1:]))
     q.update(zip(("repository", "repository_id", "pages_project"), TARGETS[q["target"]]))
+    require(m[1] != "SYNC" or q["target"] == "W01", "HOURLY_TARGET")
     return m[1].lower(), q
 
 def fresh(comment, now):
@@ -121,6 +125,45 @@ def live_comment(id):
     kind,q=fresh(c,datetime.now(timezone.utc))
     return c,kind,q
 
+def schedule_title(run):
+    return PREFIX+" hourly-router-"+str(run)
+
+def schedule_age(row,now):
+    stamp=row.get("created_at")
+    require(isinstance(stamp,str),"HOURLY_ROUTER_TIME")
+    try:
+        age=(now-datetime.fromisoformat(stamp.replace("Z","+00:00"))).total_seconds()
+    except (ValueError,TypeError,AttributeError):
+        raise ValueError("HOURLY_ROUTER_TIME") from None
+    require(0<=age<=3600,"HOURLY_STALE")
+    return stamp
+
+def dispatch_native(args):
+    p=__import__("subprocess").run(["gh","api","--method","POST",BASE+"/actions/workflows/"+WORKFLOW+"/dispatches","--input","-"],
+                                  input=json.dumps(args).encode(),stdout=__import__("subprocess").PIPE,
+                                  stderr=__import__("subprocess").PIPE,check=False)
+    require(p.returncode==0,"FIXED_DISPATCH_DENIED")
+    print("FIXED_NATIVE_DISPATCH=ACCEPTED;PROVIDER_WRITE=NO")
+
+def schedule_route():
+    e=context("schedule","refs/heads/main",OWNER)
+    # No provider or private credential in the scheduler. Activation marker is
+    # only a router hint; the immutable child rechecks private live authority.
+    if "S03_W01_HOURLY_ROUTER_ACTIVE=YES" not in (runtime.REPO_ROOT/"docs/authority/CURRENT.md").read_text().splitlines():
+        print("W01_HOURLY_ROUTER=INACTIVE")
+        return
+    event=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
+    require(event.get("schedule")=="23 * * * *","HOURLY_CRON")
+    run=int(e["GITHUB_RUN_ID"])
+    row=runtime.gh(BASE+"/actions/runs/"+str(run))
+    run_identity(row,run,"schedule","main",schedule_title(run),OWNER,OWNER_ID,e["GITHUB_SHA"])
+    schedule_age(row,datetime.now(timezone.utc))
+    tag=runtime.gh(BASE+"/git/ref/tags/"+TAG)
+    sha=tag.get("object",{}).get("sha")
+    require(isinstance(sha,str) and re.fullmatch(HEX,sha),"FIXED_TAG_SOURCE")
+    control_identity(sha)
+    dispatch_native({"ref":TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":"W01"}})
+
 def route():
     e=context("issue_comment","refs/heads/main",OWNER)
     event=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
@@ -139,19 +182,30 @@ def route():
     # Child validates the independent live comment, run identity and protected tag
     # itself. Neither router outputs nor uploaded scripts convey authorization.
     args={"ref":TAG,"inputs":{"comment_id":str(id),"router_run":str(run),"kind":kind,"target":q["target"]}}
-    p=__import__("subprocess").run(["gh","api","--method","POST",BASE+"/actions/workflows/"+WORKFLOW+"/dispatches","--input","-"],
-                                  input=json.dumps(args).encode(),stdout=__import__("subprocess").PIPE,
-                                  stderr=__import__("subprocess").PIPE,check=False)
-    require(p.returncode==0,"FIXED_DISPATCH_DENIED")
-    print("FIXED_NATIVE_DISPATCH=ACCEPTED;PROVIDER_WRITE=NO")
+    dispatch_native(args)
 
 def child():
     e=context("workflow_dispatch",REF,BOT)
     inputs=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text()).get("inputs",{})
     require(set(inputs)=={"comment_id","router_run","kind","target"} and
-            all(isinstance(inputs[k],str) and re.fullmatch(r"[1-9][0-9]{0,19}",inputs[k]) for k in ("comment_id","router_run")),
+            isinstance(inputs["router_run"],str) and re.fullmatch(r"[1-9][0-9]{0,19}",inputs["router_run"]) and
+            isinstance(inputs["comment_id"],str) and re.fullmatch(r"0|[1-9][0-9]{0,19}",inputs["comment_id"]),
             "FIXED_DISPATCH_INPUT")
     id,router_id=int(inputs["comment_id"]),int(inputs["router_run"])
+    if id==0:
+        require(inputs["kind"]=="sync" and inputs["target"]=="W01","HOURLY_INPUT")
+        q={"target":"W01","control":e["GITHUB_SHA"],"fixed_schedule":router_id}
+        q.update(zip(("repository","repository_id","pages_project"),TARGETS["W01"]))
+        tree=control_identity(q["control"])
+        require(runtime.command("FIXED_LOCAL_TREE",["git","rev-parse","HEAD^{tree}"]).decode().strip()==tree,"FIXED_LOCAL_TREE")
+        router=runtime.gh(BASE+"/actions/runs/"+str(router_id))
+        run_identity(router,router_id,"schedule","main",schedule_title(router_id),OWNER,OWNER_ID)
+        runtime.require_ancestor(REPO,q["control"],router["head_sha"])
+        stamp=schedule_age(router,datetime.now(timezone.utc))
+        run=int(e["GITHUB_RUN_ID"]); title=PREFIX+" sync W01 schedule-"+str(router_id)
+        run_identity(runtime.gh(BASE+"/actions/runs/"+str(run)),run,"workflow_dispatch",TAG,title,BOT,BOT_ID,q["control"])
+        unique(inventory("workflow_dispatch",stamp),run,title)
+        return "sync",q,tree,id
     c,kind,q=live_comment(id)
     require(kind==inputs["kind"] and q["target"]==inputs["target"] and q["control"]==e["GITHUB_SHA"],"FIXED_REQUEST_BINDING")
     tree=control_identity(q["control"])
@@ -168,22 +222,17 @@ def child():
     return kind,q,tree,id
 
 def require_probe(q):
-    rows=runtime.gh(BASE+"/actions/workflows/"+WORKFLOW+"/runs?"+
-                    urlencode({"event":"workflow_dispatch","head_sha":q["control"],"status":"success","per_page":100}))
-    require(type(rows.get("total_count")) is int and rows["total_count"]<=100,"FIXED_PROBE_INVENTORY")
-    for row in rows.get("workflow_runs",[]):
-        m=re.fullmatch(PREFIX+" probe "+q["target"]+r" comment-([1-9][0-9]*)",row.get("display_title",""))
-        if not m or row.get("status")!="completed" or row.get("conclusion")!="success":
-            continue
-        id=row.get("id")
-        run_identity(runtime.gh(BASE+"/actions/runs/"+str(id)),id,"workflow_dispatch",TAG,row["display_title"],BOT,BOT_ID,q["control"])
-        jobs=runtime.gh(BASE+"/actions/runs/"+str(id)+"/attempts/1/jobs?per_page=100")
-        matched=[x for x in jobs.get("jobs",[]) if x.get("name")=="Fixed control provider GET-only" and x.get("conclusion")=="success"]
-        if len(matched)==1 and all(any(s.get("name")==n and s.get("conclusion")=="success" for s in matched[0].get("steps",[]))
-                               for n in ("Recheck live fixed Owner request","Only GET fixed Pages project")):
-            print("FIXED_CONTROL_PROVIDER_GET=PASS;RUN="+str(id))
-            return
-    raise ValueError("FIXED_CONTROL_PROVIDER_GET_REQUIRED")
+    id=q.get("probe_run")
+    require(type(id) is int and id>0,"FIXED_PROBE_RUN_ID")
+    row=runtime.gh(BASE+"/actions/runs/"+str(id))
+    m=re.fullmatch(PREFIX+" probe "+q["target"]+r" comment-([1-9][0-9]*)",row.get("display_title",""))
+    require(m is not None and row.get("status")=="completed" and row.get("conclusion")=="success","FIXED_PROBE_RESULT")
+    run_identity(row,id,"workflow_dispatch",TAG,row["display_title"],BOT,BOT_ID,q["control"])
+    jobs=runtime.gh(BASE+"/actions/runs/"+str(id)+"/attempts/1/jobs?per_page=100")
+    matched=[x for x in jobs.get("jobs",[]) if x.get("name")=="Fixed control provider GET-only" and x.get("conclusion")=="success"]
+    require(len(matched)==1 and all(any(s.get("name")==n and s.get("conclusion")=="success" for s in matched[0].get("steps",[]))
+                                for n in ("Recheck live fixed Owner request","Only GET fixed Pages project")),"FIXED_CONTROL_PROVIDER_GET_REQUIRED")
+    print("FIXED_CONTROL_PROVIDER_GET=PASS;RUN="+str(id))
 
 def intake():
     kind,q,tree,id=child()
@@ -227,7 +276,7 @@ def deploy():
 
 if __name__=="__main__":
     try:
-        handlers={"route":route,"intake":intake,"authority":private_authority,"download":download,
+        handlers={"route":route,"schedule-route":schedule_route,"intake":intake,"authority":private_authority,"download":download,
                   "deploy":deploy,"stage":lambda:runtime.prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
                   "handoff":runtime.check_handoff,"public-bytes":runtime.public_bytes,
                   "browser":lambda:runtime.browser_readback(Path(sys.argv[2]).resolve(strict=True))}

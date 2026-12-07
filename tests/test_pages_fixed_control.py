@@ -48,11 +48,11 @@ class FixedControlTest(unittest.TestCase):
     def test_actual_workflow_isolation(self):
         p=Path(__file__).resolve().parents[1]/".github/workflows"/WORKFLOW
         data=yaml.load(p.read_text(),Loader=StrictLoader)
-        self.assertEqual(set(data["on"]),{"issue_comment","workflow_dispatch"})
+        self.assertEqual(set(data["on"]),{"issue_comment","workflow_dispatch","schedule"})
         self.assertEqual(inspect_workflow(p)["failures"],[])
         for name,job in data["jobs"].items():
             raw=str(job)
-            if name in ("deploy","readonly"):
+            if name in ("deploy","readonly","hourly-read","hourly-apply"):
                 self.assertEqual(job["environment"],"cloudflare-pages-production")
                 self.assertIn(REF,job["if"])
                 self.assertNotIn("VF_PRIVATE_READ_TOKEN",raw)
@@ -62,5 +62,6 @@ class FixedControlTest(unittest.TestCase):
             self.assertNotIn("contents: write",raw)
         self.assertEqual(data["jobs"]["router"]["permissions"]["actions"],"write")
         self.assertNotIn("secrets.",str(data["jobs"]["router"]))
+        self.assertNotIn("secrets.",str(data["jobs"]["hourly-router"]))
         self.assertEqual(data["jobs"]["prepare"]["needs"],"admission")
         self.assertEqual(data["jobs"]["readonly"]["needs"],"admission")
