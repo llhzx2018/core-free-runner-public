@@ -73,6 +73,9 @@ export function publicFiles(site) {
         self.assertEqual(set(data["on"]), {"issue_comment"})
         self.assertEqual(data["on"]["issue_comment"]["types"], ["created"])
         self.assertEqual(set(data["jobs"]), {"prepare", "deploy", "public-readback"})
+        self.assertIn("s03-pages-nonmatching-",data["concurrency"]["group"])
+        self.assertIn("VF-S03-PAGES-V1 ",data["concurrency"]["group"])
+        self.assertEqual(data["concurrency"]["cancel-in-progress"],"false")
         for name, job in data["jobs"].items():
             self.assertIn("refs/heads/main", job["if"])
             self.assertIn("github.run_attempt == 1", job["if"])
@@ -94,6 +97,9 @@ export function publicFiles(site) {
     def test_dedicated_readonly_probe_has_no_upload(self):
         p = Path(__file__).resolve().parents[1] / ".github/workflows/pages-readonly-probe.yml"
         data = yaml.load(p.read_text(), Loader=StrictLoader)
+        self.assertIn("s03-pages-nonmatching-",data["concurrency"]["group"])
+        self.assertIn("s03-pages-readonly",data["concurrency"]["group"])
+        self.assertIn("VF-S03-PAGES-READONLY-V1 ",data["concurrency"]["group"])
         job = data["jobs"]["readonly"]
         self.assertIn("refs/heads/main", job["if"])
         self.assertIn("VF-S03-PAGES-READONLY-V1 ", job["if"])

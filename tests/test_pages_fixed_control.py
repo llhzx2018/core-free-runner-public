@@ -51,10 +51,30 @@ class FixedControlTest(unittest.TestCase):
         for stamp,now in ((None,1000),("",1000),("1000",1601),("1000",999),("1e3",1000)):
             with self.subTest(stamp=stamp,now=now),self.assertRaises(ValueError):
                 require_fresh_receipt(stamp,now)
+    def test_queue_cancellation_narrow_scope(self):
+        c=comment()
+        c["body"]="VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL="+SHA
+        row={"id":5,"repository":{"id":REPO_ID},"event":"issue_comment","head_branch":"main",
+             "run_attempt":1,"actor":c["user"],"triggering_actor":c["user"],"head_sha":SHA,
+             "path":LEGACY_PROBE,"display_title":"VF-S03-PAGES-READONLY-V1 D01 comment-123","status":"waiting"}
+        j={"name":"S03 Cloudflare GET-only","status":"waiting","steps":[]}
+        self.assertTrue(queue_candidate(row,[j],c,"b"*40,NOW))
+        self.assertFalse(queue_candidate(row,[j],c,SHA,NOW))
+        for patch in ({"status":"in_progress"},{"path":LEGACY_DEPLOY},{"run_attempt":2},{"head_branch":TAG}):
+            self.assertFalse(queue_candidate({**row,**patch},[j],c,"b"*40,NOW))
+        self.assertFalse(queue_candidate(row,[{**j,"steps":[{"name":"started"}]}],c,"b"*40,NOW))
+        other={**row,"path":LEGACY_DEPLOY,"display_title":"VF-S03-PAGES-V1 comment-123","status":"pending"}
+        self.assertTrue(queue_candidate(other,[],c,SHA,NOW))
+        self.assertFalse(queue_candidate(other,[j],c,SHA,NOW))
+        self.assertFalse(queue_candidate(other,[],{**c,"body":"VF-S03-PAGES-V1 TARGET=D01"},SHA,NOW))
     def test_actual_workflow_isolation(self):
         p=Path(__file__).resolve().parents[1]/".github/workflows"/WORKFLOW
         data=yaml.load(p.read_text(),Loader=StrictLoader)
         self.assertEqual(set(data["on"]),{"issue_comment","workflow_dispatch","schedule"})
+        self.assertIn("s03-pages-nonwriting-",data["concurrency"]["group"])
+        self.assertIn("s03-pages-readonly",data["concurrency"]["group"])
+        self.assertIn("s03-pages-production",data["concurrency"]["group"])
+        self.assertEqual(data["concurrency"]["cancel-in-progress"],"false")
         self.assertEqual(inspect_workflow(p)["failures"],[])
         for name,job in data["jobs"].items():
             raw=str(job)
