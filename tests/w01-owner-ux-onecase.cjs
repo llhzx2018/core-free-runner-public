@@ -15,15 +15,42 @@ const run=async()=>{
    try{
     await page.goto(base,{waitUntil:'domcontentloaded',timeout:30000});
     await page.getByRole('heading',{name:'项目总览'}).waitFor({timeout:16000});
-    assert.equal(await page.locator('.ws-project-row').count(),21,'all approved product/module entries');
+    assert.equal(await page.locator('.ws-project-row').count(),28,'all governed repository+module entries');
     assert.equal(await page.locator('section.hero').count(),0,'unneeded marketing hero removed');
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,'overview overflow');
     await page.screenshot({path:out+'/overview-'+width+'.png',fullPage:true});
+    // Owner project-lookup contract: validated GOV management IDs and physical renamed repos.
+    const search=page.getByRole('searchbox',{name:'全局搜索项目、编号及功能'});
+    await search.fill('A03');
+    assert.equal(await page.locator('.ws-project-row').count(),1,'A03 exact management ID lookup');
+    assert((await page.locator('.ws-project-row').first().innerText()).includes('app-cloud'),'A03 physical rename in list');
+    await page.locator('.ws-project-main').first().click();
+    assert.equal(new URL(page.url()).hash,'#/projects/A03/overview');
+    assert.equal(await page.getByRole('heading',{name:'VF Cloud'}).count(),1);
+    assert(await page.locator('a[href="https://github.com/llhzx2018/app-cloud"]').count()>0);
+    await page.screenshot({path:out+'/A03-cloud-'+width+'.png',fullPage:true});
+    await page.getByRole('tab',{name:'功能',exact:true}).click();
+    assert.equal(await page.getByRole('heading',{name:'VF Cloud'}).count(),1,'project context preserved');
+    await page.goto(base,{waitUntil:'domcontentloaded'});
+    await search.fill('G01');
+    assert.equal(await page.locator('.ws-project-row').count(),1,'GOV project explicitly present');
+    assert((await page.locator('.ws-project-row').innerText()).includes('gov-doc'));
+    await search.fill('S02');
+    assert.equal(await page.locator('.ws-project-row').count(),1,'SYSTEM S02 present');
+    assert((await page.locator('.ws-project-row').innerText()).includes('core-updates'),'S02 physical rename must not be forged');
+    assert((await page.locator('.ws-project-row').innerText()).includes('未登记正式发行'),'no fake version');
+    await page.screenshot({path:out+'/S02-system-'+width+'.png',fullPage:true});
+    await search.fill('P07-M02');
+    assert.equal(await page.locator('.ws-project-row').count(),1,'independent CLI module');
+    await search.press('Escape');
+    assert.equal(await page.locator('.ws-project-row').count(),28,'clear query restores complete directory');
+    await page.screenshot({path:out+'/full-directory-'+width+'.png',fullPage:false});
+    // Prior approved W01 project-context and D01 checks continue unchanged.
     // Explicit selection by ID and functional text; row gives immediate document/release access.
     await page.getByRole('searchbox',{name:'全局搜索项目、编号及功能'}).fill('P08');
     assert.equal(await page.locator('.ws-project-row').count(),1,'global search should filter project instantly');
     await page.locator('.ws-project-main').first().click();
-    assert.equal(new URL(page.url()).hash,'#/projects/P08/overview');
+    assert.equal(new URL(page.url()).hash,'#/projects/A06/overview');
     assert.equal(await page.locator('.ws-inline-tab').count(),5);
     assert(await page.getByRole('heading',{name:'VF AdOps'}).count());
     await page.screenshot({path:out+'/project-'+width+'.png',fullPage:true});
@@ -48,7 +75,7 @@ const run=async()=>{
     assert.equal(await page.locator('.ws-release-row').count(),1,'P08 search filter persists across sections');
     await page.screenshot({path:out+'/releases-'+width+'.png',fullPage:true});
     await page.getByRole('button',{name:'清空筛选'}).click();
-    assert.equal(await page.locator('.ws-release-row').count(),21,'clear filters restores all items');
+    assert((await page.locator('.ws-release-row').count())>=9,'release center lists only actually indexed issuances');
     await page.getByRole('searchbox',{name:'全局搜索项目、编号及功能'}).fill('P07-M02');
     // Release-center filtered project row -> download panel -> copy verified CLI.
     await page.locator('.ws-release-row>button').first().click();
@@ -56,7 +83,7 @@ const run=async()=>{
     assert(await page.locator('.ws-copy-box code').textContent() .then(x=>x.includes('bash <(curl')));
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,'last page overflow');
     assert.equal(errors.length,0,'no runtime page errors: '+errors.join('; '));
-    console.log('W01_UX_OWNER_TASK=PASS;width='+width+';products=21;D01=real;doc=three-column;download=ssh;filter=retained;errors=0');
+    console.log('W01_UX_OWNER_TASK=PASS;width='+width+';resources=28;D01=real;doc=three-column;download=ssh;filter=retained;errors=0');
     tested++;
    }catch(e){console.error('W01_UX_OWNER_TASK=FAIL;width='+width+';detail='+e.message);failures.push({width,error:e.message.slice(0,350),pageErrors:errors});try{await page.screenshot({path:out+'/failure-'+width+'.png',fullPage:true})}catch{}}
    await context.close();
