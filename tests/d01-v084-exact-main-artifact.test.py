@@ -178,5 +178,32 @@ class TestExactPrivateHoldTransfer(unittest.TestCase):
                         MODULE.verify_private_hold_checkout(checkout, root/'invalid')
 
 
+class TestZipPathSecurity(unittest.TestCase):
+    def test_exact_zip_path_negative_variants(self):
+        import io, zipfile, stat, warnings
+        def check(names, symlink=False):
+            buf = io.BytesIO()
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                with zipfile.ZipFile(buf, 'w') as z:
+                    for n in names:
+                        info = zipfile.ZipInfo(n)
+                        if symlink:
+                            info.create_system = 3
+                            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                        z.writestr(info, b'synthetic')
+            buf.seek(0)
+            with zipfile.ZipFile(buf) as z:
+                return MODULE.safe_zip_paths(z)
+        self.assertEqual(check(['assets/main.js']), ['assets/main.js'])
+        for n in ['../escape', '/abs', 'a\\b', 'a//b', 'a/./b', 'a/.hidden', 'C:/evil', 'a/']:
+            with self.subTest(path=n), self.assertRaisesRegex(RuntimeError, 'ZIP_PATH_OR_TYPE'):
+                check([n])
+        with self.assertRaisesRegex(RuntimeError, 'ZIP_PATH_OR_TYPE'):
+            check(['asset.js'], True)
+        with self.assertRaisesRegex(RuntimeError, 'ZIP_DUPLICATE_OR_CRC'):
+            check(['asset.js', 'asset.js'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

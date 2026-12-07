@@ -157,14 +157,15 @@ def safe_zip_entry(z, name, limit=80 * 1024 * 1024):
 
 def safe_zip_paths(z):
     names = z.namelist()
-    require(len(names) == len(set(names)) and z.testzip() is None, 'ZIP_DUPLICATE_OR_CRC')
+    require(len(names) == len(set(names)), 'ZIP_DUPLICATE_OR_CRC')
     for info in z.infolist():
         n = info.filename
-        require(bool(n) and not n.startswith('/') and '\\\\' not in n and
-                '\\x00' not in n and '//' not in n and '..' not in Path(n).parts and
-                not n.endswith('/') and stat.S_IFMT(info.external_attr >> 16)
-                not in (stat.S_IFLNK, stat.S_IFDIR) and info.file_size < 25*1024*1024,
-                'ZIP_PATH_OR_TYPE')
+        require(bool(n) and info.orig_filename == n and not n.startswith('/') and
+                '\\' not in n and '\x00' not in n and ':' not in n and
+                all(p not in ('', '.', '..') and not p.startswith('.') for p in n.split('/')) and
+                stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG) and
+                info.file_size < 25*1024*1024, 'ZIP_PATH_OR_TYPE')
+    require(z.testzip() is None, 'ZIP_DUPLICATE_OR_CRC')
     return names
 
 
