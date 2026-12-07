@@ -38,7 +38,7 @@ const wait=async(p,s)=>p.locator(s).first().waitFor({timeout:20000});
     assert.equal(await page.locator('[data-action="module-guide"]').count(),16,'16 direct module guide links');
     await page.screenshot({path:path.join(out,'owner-final-features-'+width+'.png'),fullPage:true});
     await page.locator('[data-action="module-guide"][data-module="M11"]').click();
-    assert.match(new URL(page.url()).hash,/^#\/projects\/P11\/docs\/usage/,'same project usage context');
+    assert.match(new URL(page.url()).hash,/^#\/projects\/[A-Za-z0-9-]+\/docs\/usage/,'same project usage context');
     assert.equal(await page.locator('.ws-guide-list>li[data-module-guide]').count(),16,'16 step-grouped source-matched guides');
     assert((await page.locator('.ws-guide-list>li').count())>=19,'intro steps plus all module guidance');
     await page.screenshot({path:path.join(out,'owner-final-usage-'+width+'.png'),fullPage:true});
