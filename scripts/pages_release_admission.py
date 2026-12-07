@@ -19,6 +19,13 @@ D01_ROOT = {"index.html", "release.json", "robots.txt"}
 # W01's current issued template contract; future inventory changes require review.
 W01_FILES = {"index.html", "style.css", "app.js", "catalog.js", "routes.js",
              "productPage.js", "_headers", "robots.txt", "catalog.json"}
+# Exact source ZIP inventories are bound to formally issued W01 versions.
+W01_FILES_V050 = W01_FILES | {"d01-portal.css", "d01-islands.js",
+                             "d01-islands.css", "vue-license.txt",
+                             "applicationGuides.js", "serviceGuides.js",
+                             "wordpressGuides.js", "terminalGuides.js"}
+W01_BY_VERSION = {"0.4.0": frozenset(W01_FILES),
+                  "0.5.0": frozenset(W01_FILES_V050)}
 SECRET = re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|"
                     rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[A-Z0-9]{16}")
 MAX_FILE = 25 * 1024 * 1024
@@ -64,11 +71,11 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def allowed_path(target, name):
+def allowed_path(target, name, version=None):
     if target == "D01":
         return name in D01_ROOT or D01_ASSET.fullmatch(name) is not None
     if target == "W01":
-        return name in W01_FILES
+        return name in W01_BY_VERSION.get(version, ())
     return False
 
 
@@ -88,7 +95,7 @@ def checked_site(q, archive):
             mode = stat.S_IFMT(item.external_attr >> 16)
             require(name == item.orig_filename and name not in files and not item.is_dir()
                     and mode in (0, stat.S_IFREG) and not (item.flag_bits & 1)
-                    and allowed_path(q["target"], name)
+                    and allowed_path(q["target"], name, q["version"])
                     and not re.search(r"registry|secret|credential|private[-_]key", name, re.I)
                     and not any(part in ("", ".", "..") for part in name.split("/"))
                     and not PurePosixPath(name).is_absolute(), "SITE_PUBLIC_PATH")
@@ -109,12 +116,12 @@ def checked_site(q, archive):
             and b"noindex" in files["index.html"] and b"nofollow" in files["index.html"],
             "D01_SITE_IDENTITY")
     else:
-        require(files.keys() == W01_FILES, "W01_ISSUED_INVENTORY")
+        require(files.keys() == W01_BY_VERSION.get(q["version"], ()), "W01_ISSUED_INVENTORY")
     return files
 
 
 def handoff_manifest(q, files):
-    require(files and all(allowed_path(q["target"], name) for name in files), "HANDOFF_PATH")
+    require(files and all(allowed_path(q["target"], name, q["version"]) for name in files), "HANDOFF_PATH")
     return {"target": q["target"], "source": q["source"], "tree": q["tree"],
             "asset": q["asset"], "site_sha256": q["sha256"],
             "files": {name: {"bytes": len(data), "sha256": digest(data)}
@@ -134,7 +141,7 @@ def verify_handoff(q, root, manifest, expected_digest):
         if path.is_dir():
             require(q["target"] == "D01" and name == "assets", "HANDOFF_DIRECTORY")
             continue
-        require(path.is_file() and allowed_path(q["target"], name), "HANDOFF_PATH")
+        require(path.is_file() and allowed_path(q["target"], name, q["version"]), "HANDOFF_PATH")
         size = path.stat().st_size
         total += size
         require(size <= MAX_FILE and total <= MAX_TOTAL, "HANDOFF_SIZE")

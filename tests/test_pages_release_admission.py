@@ -101,10 +101,41 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
         from scripts.pages_release_admission import W01_FILES
         with tempfile.TemporaryDirectory() as tmp:
             archive, q = self.archive(Path(tmp), {name: b"fixture" for name in W01_FILES})
-            q["target"] = "W01"
+            q.update(target="W01", version="0.4.0")
             self.assertEqual(set(checked_site(q, archive)), W01_FILES)
             with self.assertRaises(ValueError):
                 checked_site({**q, "target": "D01"}, archive)
+
+    def test_w01_v050_exact_seventeen_files_and_handoff(self):
+        from scripts.pages_release_admission import W01_FILES, W01_FILES_V050, allowed_path
+        self.assertEqual(len(W01_FILES), 9)
+        self.assertEqual(len(W01_FILES_V050), 17)
+        with tempfile.TemporaryDirectory() as tmp:
+            data = {name: b"static-safe-v050" for name in W01_FILES_V050}
+            archive, q = self.archive(Path(tmp), data)
+            q.update(target="W01", version="0.5.0")
+            files = checked_site(q, archive)
+            self.assertEqual(set(files), W01_FILES_V050)
+            for version in ("0.4.0", "0.6.0", "0.8.4"):
+                with self.subTest(version=version), self.assertRaises(ValueError):
+                    checked_site({**q, "version": version}, archive)
+            manifest = handoff_manifest(q, files)
+            for name in ("registry.js", "private.txt", "unknown.js", "../escape"):
+                self.assertFalse(allowed_path("W01", name, "0.5.0"))
+                with self.assertRaises(ValueError):
+                    handoff_manifest(q, {**files, name: b"wrong"})
+            with self.assertRaises(ValueError):
+                handoff_manifest({**q, "version": "0.4.0"}, files)
+            checksum = hashlib.sha256(json.dumps(manifest, sort_keys=True,
+                                separators=(",", ":")).encode()).hexdigest()
+            stage = Path(tmp) / "stage"
+            stage.mkdir()
+            for name, content in files.items():
+                (stage / name).write_bytes(content)
+            self.assertEqual(verify_handoff(q, stage, manifest, checksum), 17)
+            (stage / "d01-islands.js").write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                verify_handoff(q, stage, manifest, checksum)
 
 
 if __name__ == "__main__":
