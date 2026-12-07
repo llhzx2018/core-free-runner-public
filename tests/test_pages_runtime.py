@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+import yaml
+from scripts.check_pages_preflight import StrictLoader
 from scripts.pages_runtime import require_branch, unique_run, verify_canonical
 
 
@@ -35,3 +38,36 @@ class PagesRuntimeTest(unittest.TestCase):
         p["canonical_deployment"]["environment"] = "preview"
         with self.assertRaises(ValueError):
             verify_canonical(p, sha)
+
+
+    def test_locked_template_isolated_credentials(self):
+        root = Path(__file__).resolve().parents[1]
+        p = root / "ops/pages/pages-owner-deploy.yml"
+        data = yaml.load(p.read_text(), Loader=StrictLoader)
+        self.assertEqual(set(data["on"]), {"issue_comment"})
+        self.assertEqual(data["on"]["issue_comment"]["types"], ["created"])
+        self.assertEqual(set(data["jobs"]), {"prepare", "deploy", "public-readback"})
+        for name, job in data["jobs"].items():
+            self.assertEqual(job["if"], "$" + "{{ false }}")
+            if name != "deploy":
+                self.assertNotIn("environment", job)
+                self.assertNotIn("CLOUDFLARE_", str(job))
+            else:
+                self.assertEqual(job["environment"], "cloudflare-pages-production")
+                self.assertNotIn("VF_PRIVATE_READ_TOKEN", str(job))
+                secret_steps = [s for s in job["steps"] if "CLOUDFLARE_" in str(s)]
+                self.assertEqual(len(secret_steps), 1)
+                self.assertEqual(secret_steps[0]["run"], "python3 -B -m scripts.pages_runtime deploy")
+            for step in job["steps"]:
+                if "uses" in step:
+                    self.assertRegex(step["uses"], r"^[^@]+@[a-f0-9]{40}$")
+        self.assertFalse((root / ".github/workflows/pages-owner-deploy.yml").exists())
+
+    def test_locked_readonly_probe_has_no_upload(self):
+        p = Path(__file__).resolve().parents[1] / "ops/pages/pages-readonly-probe.yml"
+        data = yaml.load(p.read_text(), Loader=StrictLoader)
+        job = data["jobs"]["readonly"]
+        self.assertEqual(job["if"], "$" + "{{ false }}")
+        self.assertEqual(job["environment"], "cloudflare-pages-production")
+        self.assertNotIn("wrangler", p.read_text().lower())
+        self.assertNotIn("VF_PRIVATE_READ_TOKEN", p.read_text())

@@ -124,7 +124,7 @@ def intake():
     else:
         path.write_text(json.dumps(q, sort_keys=True))
         path.chmod(0o600)
-    for key in ("target", "repository", "source", "tree"):
+    for key in ("target", "repository", "source", "tree", "owning"):
         put_output(key, q[key])
     print("FRESH_EXACT_OWNER_SINGLE_RUN=PASS")
 
@@ -278,9 +278,20 @@ def deploy():
                 cwd=work, env=env)
     except Exception:
         print("PROVIDER_WRITE_OUTCOME=UNKNOWN;NO_AUTOMATIC_RETRY_OR_ROLLBACK")
+        try:
+            observed = _read_project(target, account, token)
+            _, metadata = canonical(observed)
+            actual = metadata.get("commit_hash")
+            print("PROVIDER_AFTER_FAILURE_SOURCE=" + (actual if isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{40}", actual) else "UNKNOWN"))
+        except Exception:
+            print("PROVIDER_AFTER_FAILURE_SOURCE=NOT_PROVEN")
         raise
     print("PROVIDER_UPLOAD_RETURNED=SUCCESS")
-    deployment = verify_canonical(_read_project(target, account, token), q["source"])
+    observed = _read_project(target, account, token)
+    _, metadata = canonical(observed)
+    actual = metadata.get("commit_hash")
+    print("PROVIDER_AFTER_UPLOAD_SOURCE=" + (actual if isinstance(actual, str) and re.fullmatch(r"[a-f0-9]{40}", actual) else "UNKNOWN"))
+    deployment = verify_canonical(observed, q["source"])
     print("PROVIDER_CANONICAL_SOURCE=PASS;DEPLOYMENT=" + deployment)
 
 
@@ -313,12 +324,42 @@ def public_bytes():
     print("ANONYMOUS_HTTPS_EXACT_BYTES=PASS;FILES=" + str(count))
 
 
+def browser_readback(source):
+    q, site = check_handoff()
+    expected = q["source"] if q["target"] == "D01" else q["owning"]
+    require(command("BROWSER_SOURCE", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip()
+            == expected, "BROWSER_OWNING_IDENTITY")
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    env["CI"] = "true"
+    host = q["pages_project"] + ".pages.dev"
+    if q["target"] == "D01":
+        require(command("BROWSER_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip()
+                == q["tree"], "BROWSER_ISSUED_TREE")
+        command("D01_BROWSER_DEPS", ["npm", "ci", "--no-audit", "--no-fund"], cwd=source, env=env)
+        command("D01_CHROMIUM", ["npx", "--no-install", "playwright", "install", "--with-deps", "chromium"],
+                cwd=source, env=env)
+        env.update({"P09_LIVE_SITE": "https://" + host, "P09_VERIFIED_SITE_DIR": str(site),
+                    "P09_ISSUED_REGISTRY": str(source / "registry.json")})
+        command("D01_OWNING_LIVE_BROWSER", ["node", "scripts/verifyCuratedStaticSite.mjs"], cwd=source, env=env)
+    else:
+        command("W01_BROWSER_DEPS", ["npm", "install", "--no-save", "--package-lock=false",
+                "--no-audit", "--no-fund", "playwright@1.65.1"], cwd=source, env=env)
+        command("W01_CHROMIUM", ["npx", "--no-install", "playwright", "install", "--with-deps", "chromium"],
+                cwd=source, env=env)
+        env.update({"P10_PAGES_HOST": host, "NODE_PATH": str(source / "node_modules")})
+        command("W01_OWNING_LIVE_BROWSER", ["node", ".github/scripts/p10-pages-smoke.cjs", "online"],
+                cwd=source, env=env)
+    print("OWNING_ONLINE_BROWSER=PASS")
+
+
+
 if __name__ == "__main__":
     try:
         action = sys.argv[1]
         handlers = {"intake": intake, "download": prepare_download,
                     "stage": lambda: prepare_stage(Path(sys.argv[2]).resolve(strict=True)),
-                    "handoff": check_handoff, "deploy": deploy, "public-bytes": public_bytes}
+                    "handoff": check_handoff, "deploy": deploy, "public-bytes": public_bytes,
+                    "browser": lambda: browser_readback(Path(sys.argv[2]).resolve(strict=True))}
         require(action in handlers, "BAD_RUNTIME_ACTION")
         handlers[action]()
     except Exception as error:

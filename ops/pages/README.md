@@ -1,28 +1,40 @@
-# S03 Pages deployment candidate — locked before adoption
+# S03 Pages deployment candidate — LOCKED
 
-This candidate is NOT active production authority. GOV-DOC #264 and owning adoption,
-actual branch/Environment protection and independent Owner exact GO remain gates.
-The read-only template in this directory is not an active Workflow, and its job is
-explicitly disabled. No token or provider write is used by candidate CI.
+GOV-DOC #264 is effective, but this candidate is NOT active production authority.
+Both workflow templates are outside .github/workflows and every job is explicitly disabled.
+Do not install or enable either until actual GitHub branch/Environment protection,
+checker tamper resistance, complete runtime permissions and owning adoption are proven.
 
-## Reviewed stage separation
-1. Exact Owner created comment, attempt 1, fresh, live reread, fixed target,
-   exact GOV/owning/S03 main, successful formal Release PR + Tag/Source/Tree/asset.
-2. Separate private-read preparation job: fetch original released assets by verified
-   identity, never rebuild; run owning existing verifier with no Cloudflare credential.
-   D01: scripts/verifyPagesBundle.py + verifyPagesAccess.mjs publicFiles.
-   W01: src/sync/issued_template.py and owning public projection checks.
-3. Additional public static-file allowlist, hash and handoff validation in
-   scripts/pages_release_admission.py; no original private ZIP or Registry in public
-   Git/Artifact; only explicitly authorized compiled files may cross job boundary.
-4. Future dedicated main-only Environment job uses fixed reviewed S03 code and locked
-   Wrangler dependency, checks the exact handoff again, rechecks approval immediately
-   before Direct Upload; no product source/scripts or private-read credential in this job.
-5. Existing owning Provider canonical source, anonymous actual full-file bytes,
-   headers and functional/browser readback remain mandatory. Separate public browser
-   verification job has no production credential. W01 hourly is independent and
-   disabled pending one-active-writer cutover plus complete owning sync validation.
+## Evidence retained from this PR
+- GOV01 #264 merged; protected main required check name S03 Pages Security Required, App 15368.
+  Detailed protection and Environment metadata cannot be read by the current connector.
+- D01 v0.8.4 original exact remote Site ZIP 809986 bytes, Source 06bc93750e8e593f5545c822bd2b98a150bd7a65,
+  Tree ff7f107739430c557ece48fb27d76126ee6c4013, asset 843790773,
+  SHA256 68ec78a20bbadfbbdf965e0ea4f841f99f00c90eea94c1ba9877a7bedec4254c.
+  Run 47753610416 / Job 146411869584: owning original bundle and 148 static files PASS,
+  private cleanup PASS, no private Artifact. Runtime PR endpoint HTTP 403 remains a hard blocker;
+  the independent original-byte proof did not replace the runtime PR gate.
+- Run 47753961360: actual public synthetic handoff artifact 16031377937 by exact ID,
+  Job 146413029932 handoff and tamper denial PASS. No actual product artifact was made public.
+- Job 146412975271: public Wrangler 4.171.0, full dependency lock and no-secret npm ci /
+  executable proof PASS. Exact lock is retained and hash-gated.
+- The temporary proof workflows were removed; preserve the historical results.
 
-The current candidate implements the additional release/handoff predicates and locked
-GET-only template. Runtime dispatch wiring, formal owning artifact checks and actual
-production upload/readback are still pending; do not treat this document as readiness.
+## Candidate runtime
+The template binds exact live Owner-created comment, current S03/GOV/owning main,
+formal release identity and single run; private verification is separate from the
+production Environment. Only explicitly authorized, validated compiled static
+files and a digest manifest cross the same-run artifact boundary. Rehash actual
+files before secret injection; use the pinned Wrangler dependency and fixed project;
+perform Provider canonical Source, anonymous byte/security-header and existing
+owning browser readback. No private source, Registry, private ZIP or provider token
+is uploaded. No automatic retry/rollback after attempted Provider write.
+
+## Remaining activation gates
+- Independent actual protection/Environment and trusted main write/critical checker review.
+- Runtime full PR metadata read gate; do not bypass the observed 403.
+- S03 and corresponding owning Current/Acceptance adoption, W01 one-writer cutover.
+- Actual read-only Cloudflare permission proof with protected main.
+- Full runtime machine admission. This candidate has not executed a production job.
+- Separate exact Owner version GO. W01 hourly sync remains inactive pending its separate
+  existing privacy, completeness, changed-only and single-writer proof.
