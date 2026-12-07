@@ -213,36 +213,28 @@ jobs:
           npm run build > "$RUNNER_TEMP/d02-vite.log" 2>&1 || { echo D02_VUE_BUILD=FAIL; exit 1; }
           test -s public/build/manifest.json
           echo D02_LOCKED_BUILD=PASS
-      - name: Preserve original built private starter candidate
-        id: candidate
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          set -Eeuo pipefail
-          set +x
-          umask 077
-          cd "$RUNNER_TEMP/d02-consumer"
-          mkdir -m 700 "$RUNNER_TEMP/d02-sealed-candidate"
-          tar --exclude='./node_modules' --exclude='./.env' --exclude='./storage/logs/*' -czf "$RUNNER_TEMP/d02-starter-candidate.tar.gz" .
-          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/d02-starter-candidate.tar.gz" -out "$RUNNER_TEMP/d02-sealed-candidate/starter.cms" -outform DER "$RUNNER_TEMP/d02-recipient.pem"
-          sha256sum "$RUNNER_TEMP/d02-starter-candidate.tar.gz" "$RUNNER_TEMP/d02-sealed-candidate/starter.cms" | awk '{print $1}' > "$RUNNER_TEMP/d02-sealed-candidate/SHA256.txt"
-          rm "$RUNNER_TEMP/d02-starter-candidate.tar.gz"
-          echo D02_PRIVATE_CANDIDATE_ENCRYPTED=PASS
-      - name: Preserve ciphertext only
-        if: always() && steps.candidate.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: d02-locked-starter-candidate-encrypted
-          path: ${{ runner.temp }}/d02-sealed-candidate/*
-          retention-days: 14
-          if-no-files-found: error
       - name: Real trusted HTTPS PHP-FPM and three-engine maintenance
         if: always() && steps.build.outcome == 'success'
         run: |
           set -Eeuo pipefail
           set +x
           umask 077
-          sudo apt-get update > "$RUNNER_TEMP/d02-apt.log" 2>&1
-          sudo apt-get install -y nginx php8.4-fpm php8.4-sqlite3 php8.4-mysql php8.4-zip php8.4-mbstring php8.4-xml php8.4-curl libnss3-tools mysql-client > "$RUNNER_TEMP/d02-fpm-install.log" 2>&1 || { echo D02_HTTPS_ENVIRONMENT=FAIL; exit 1; }
+          apt_guard(){
+            local label="$1";shift
+            if ! "$@" > "$RUNNER_TEMP/d02-apt-$label.log" 2>&1; then
+              grep -E '^(E:|Err:|The following packages have unmet dependencies)' "$RUNNER_TEMP/d02-apt-$label.log" | head -15 || true
+              echo "D02_HTTPS_ENVIRONMENT_$label=FAIL";exit 1
+            fi
+          }
+          apt_guard UPDATE sudo apt-get update -qq
+          apt_guard BASE sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq software-properties-common nginx libnss3-tools
+          apt_guard PPA sudo add-apt-repository -y ppa:ondrej/php
+          apt_guard PHP_INDEX sudo apt-get update -qq
+          apt_guard PHP sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq php8.4-cli php8.4-fpm php8.4-sqlite3 php8.4-mysql php8.4-zip php8.4-mbstring php8.4-xml php8.4-curl php8.4-intl php8.4-bcmath
+          sudo systemctl stop nginx php8.4-fpm || true
+          apt_guard MYSQL sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mysql-client
+          php8.4 -r 'exit(PHP_VERSION_ID>=80400 && PHP_VERSION_ID<80500 && extension_loaded("pdo_sqlite") && extension_loaded("pdo_mysql") && extension_loaded("sodium") ? 0:2);'
+          echo D02_HTTPS_ENVIRONMENT=PASS
           python3 -m venv "$RUNNER_TEMP/d02-browser-venv"
           "$RUNNER_TEMP/d02-browser-venv/bin/pip" install playwright > "$RUNNER_TEMP/d02-pip.log" 2>&1
           "$RUNNER_TEMP/d02-browser-venv/bin/python" -m playwright install --with-deps chromium > "$RUNNER_TEMP/d02-chromium.log" 2>&1
@@ -266,7 +258,7 @@ jobs:
               client=mysql;image=mysql:8.4
               if [ "$engine" = mariadb ];then
                 client=mariadb;image=mariadb:11.4
-                sudo apt-get install -y mariadb-client > "$RUNNER_TEMP/d02-mariadb-install.log" 2>&1 || { echo D02_MARIADB_CLIENT=FAIL;fail=1;continue; }
+                sudo apt-get update -qq > /dev/null 2>&1 && sudo apt-get install -y mariadb-client > "$RUNNER_TEMP/d02-mariadb-install.log" 2>&1 || { echo D02_MARIADB_CLIENT=FAIL;fail=1;continue; }
               fi
               export VF_TEST_DB_HOST=127.0.0.1 VF_TEST_DB_PORT=3307 VF_TEST_DB_DATABASE=d02_test_source_one VF_TEST_DB_USERNAME=d02_test_source_one VF_TEST_DB_PASSWORD="$(openssl rand -hex 16)"
               rootpw="$(openssl rand -hex 16)"
