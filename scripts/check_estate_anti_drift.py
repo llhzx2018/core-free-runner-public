@@ -29,9 +29,24 @@ DYNAMIC_REPOSITORY_KEYS = {
 }
 
 REQUIRED_CURRENT_INFRASTRUCTURE = {
-    "llhzx2018/core-updates",
+    "llhzx2018/system-updates",
     "llhzx2018/gov-doc",
 }
+
+
+UPDATE_REPOSITORY = "llhzx2018/system-updates"
+UPDATE_REPOSITORY_ID = 1334867234
+
+
+def verify_update_identity(current: str, registry: dict, repo: dict) -> None:
+    section = current.split("## 7. Infrastructure Router", 1)[1].split("## 8.", 1)[0]
+    names = re.findall(r"(?m)^UPDATE\s*=\s*(llhzx2018/[a-z0-9-]+)\s*$", section)
+    rows = [r for r in registry["repositories"] if r.get("repository") in
+            {UPDATE_REPOSITORY, "llhzx2018/core-updates"}]
+    if names != [UPDATE_REPOSITORY] or len(rows) != 1 or rows[0].get("repository") != UPDATE_REPOSITORY or rows[0].get("lifecycle") != "ACTIVE" or rows[0].get("route_status") != "CURRENT_ROUTE":
+        raise ValueError("UPDATE_CANONICAL_ROUTE")
+    if repo.get("full_name") != UPDATE_REPOSITORY or repo.get("id") != UPDATE_REPOSITORY_ID or repo.get("private") is not True or repo.get("default_branch") != "main":
+        raise ValueError("UPDATE_PRIVATE_IDENTITY")
 
 
 PUBLIC_RUNNER_REPOSITORIES = {"llhzx2018/core-free-runner-public", "llhzx2018/system-runner-public"}
@@ -127,6 +142,7 @@ def read_agent_route(token: str, *, verify_private_route: bool = False) -> tuple
     registry = json.loads(file(REGISTRY_PATH))
     if verify_private_route:
         infra = json.loads(file(INFRA_AUTHORITY_PATH))
+        verify_update_identity(current, registry, get("/repos/" + UPDATE_REPOSITORY))
         public = public_runner_repository(current, registry, infra)
         verify_public_runner_identity(public, get("/repos/" + public))
         private = private_runner_repository(current, registry, infra)
@@ -336,6 +352,7 @@ def verify_live(token: str) -> list[str]:
         actual, source = read_agent_route(token, verify_private_route=True)
     except Exception as exc:
         return [_failure("LIVE_CANONICAL_ROUTE_READ", type(exc).__name__)]
+    print("UPDATE_CANONICAL_PRIVATE_IDENTITY=PASS")
     print("PUBLIC_RUNNER_CANONICAL_PUBLIC_IDENTITY=PASS")
     print("PRIVATE_RUNNER_CANONICAL_PRIVATE_IDENTITY_AND_CURRENT_READ=PASS")
     print("AGENT_CANONICAL_PRIVATE_IDENTITY=PASS")
