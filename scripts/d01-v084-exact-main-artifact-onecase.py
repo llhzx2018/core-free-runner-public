@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D01 v0.8.4 exact merged-main one-case PREISSUE ONLY; no product rebuild or publish."""
+"""D01 v0.8.4 exact merged-main one-case; publication only after explicit fresh Owner GO."""
 import argparse
 import datetime
 import hashlib
@@ -30,6 +30,8 @@ REGISTRY_SHA = '5676316bc34a0b11c64f9fb273ed56e6997aa0e78c2e98df5d5af470442a909c
 SITE_BYTES = 809986
 REGISTRY_BYTES = 477911
 RUN_ID = 47732931337
+GOV_MERGE = '74773c5b8f79eafdd0762c0074fd9893bd268b76'
+HOLD_COMMIT = '07231f48f9989bf02c507e8e0fda3b9896ae76a5'
 GOV_PR = 263
 GOV_HEAD = 'cbb9e72d29373b1ed1f7000a82b9fca43eb57316'
 GOV_BASE = 'dac8410353cb733ce5e981b2971e8fc900b1c7da'
@@ -121,8 +123,7 @@ def exact_control(event):
     require(not execute('git', 'status', '--porcelain', '--untracked-files=no'), 'CLEAN_RUNNER_CONTROL')
 
 def source_proofs(read_token):
-    """Preparation only: independently verify exact proposed GOV Git and merged D01 main.
-    The proposed case is NOT effective authority and the runtime cannot publish."""
+    """Verify merged one-case authority and exact restored canonical source."""
     repo = api(REPO, token=read_token)
     require(repo['id'] == 1480367609 and repo['private'] is True and
             repo['full_name'] == REPO, 'EXACT_PRIVATE_REPO')
@@ -130,9 +131,9 @@ def source_proofs(read_token):
     d01 = Path('private-d01')
     def git(directory, rev):
         return execute('git', '-C', str(directory), 'rev-parse', rev)
-    require(git(gov, 'HEAD') == GOV_HEAD and
+    require(git(gov, 'HEAD') == GOV_MERGE and
             git(gov, 'HEAD^{tree}') == '2af4746d2fb51aff641b1d39c06627f8bcb88641' and
-            git(gov, 'HEAD^1') == GOV_BASE, 'GOV263_EXACT_PROPOSED_CASE')
+            git(gov, 'HEAD^1') == GOV_BASE and git(gov, 'HEAD^2') == GOV_HEAD, 'GOV263_EXACT_MERGED_CASE')
     require(execute('git', '-C', str(gov), 'hash-object',
             'governance/release/cases/D01_V084_EXACT_MAIN_RETAINED_PACKAGE_20261207.md')
             == 'f5c7d18c5e6b55a33b1c601a66a90e977d98fc0d' and
@@ -143,7 +144,9 @@ def source_proofs(read_token):
             (d01 / 'VERSION').read_text().strip() == '0.8.4', 'D01_EXACT_MAIN_SOURCE_TREE')
     require(api(REPO, '/git/ref/heads/main', read_token)['object']['sha'] == SOURCE,
             'CURRENT_D01_MAIN_PIN')
-    print('D01_V084_EXACT_PROPOSED_GOV_AND_FINAL_MAIN_IDENTITY=PASS_NO_ADOPTION_CLAIM')
+    require(api('llhzx2018/gov-doc', '/git/ref/heads/main', read_token)['object']['sha'] == GOV_MERGE, 'GOV263_LIVE_EFFECTIVE_MAIN')
+    require(api(REPO, '/git/ref/heads/' + HOLD_BRANCH, read_token)['object']['sha'] == HOLD_COMMIT, 'EXACT_PRIVATE_HOLD_PIN')
+    print('D01_V084_EFFECTIVE_GOV_AND_RESTORED_FINAL_MAIN_IDENTITY=PASS')
     return SOURCE
 
 
@@ -293,9 +296,44 @@ def absences(write_token):
     require(not get('/git/ref/tags/v0.8.4') and
             not get('/releases/tags/v0.8.4'), 'DUPLICATE_FORMAL_RELEASE')
 
+def release_exact(write_token, directory):
+    absences(write_token)
+    paths = [str(directory / x) for x in FILES]
+    env = dict(os.environ)
+    env['GH_TOKEN'] = write_token
+    subprocess.run(['gh', 'release', 'create', 'v0.8.4', *paths,
+                    '--repo', REPO, '--target', SOURCE, '--title', 'VF UI v0.8.4',
+                    '--notes', ('Private verified original stable Site/Registry package. '
+                                'Exact merged PR #67 main source 06bc9375, '
+                                'tree ff7f1077. Registry stays private; '
+                                'Pages production requires separate Owner deploy GO.')],
+                   check=True, env=env)
+    tag = api(REPO, '/git/ref/tags/v0.8.4', write_token)
+    remote = api(REPO, '/releases/tags/v0.8.4', write_token)
+    require(tag['object']['sha'] == SOURCE and tag['object']['type'] == 'commit' and
+            remote['tag_name'] == 'v0.8.4' and remote['target_commitish'] == SOURCE and
+            not remote['draft'] and not remote['prerelease'], 'OFFICIAL_TAG_RELEASE_IDENTITY')
+    assets = {a['name']: a for a in remote['assets']}
+    require(set(assets) == set(FILES), 'OFFICIAL_EIGHT_ASSETS')
+    remote_dir = directory.parent / 'remote'
+    remote_dir.mkdir(mode=0o700)
+    subprocess.run(['gh', 'release', 'download', 'v0.8.4', '--repo', REPO,
+                    '--dir', str(remote_dir)], check=True, env=env)
+    for name in FILES:
+        a = assets[name]
+        content = remote_dir / name
+        require(content.exists() and content.stat().st_size == (directory / name).stat().st_size
+                and hash_file(content) == hash_file(directory / name) and
+                a['size'] == content.stat().st_size and
+                a['digest'] == 'sha256:' + hash_file(content) and
+                a['state'] == 'uploaded', 'OFFICIAL_REMOTE_ASSET_BYTES:' + name)
+    print('D01_V084_FORMAL_PRIVATE_RELEASE_REMOTE_EIGHT_ASSETS=PASS')
+    print('D01_V084_RELEASE_ID=' + str(remote['id']))
+    print('D01_V084_SITE_ASSET_ID=' + str(assets[SITE]['id']))
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mode', required=True, choices=('probe', 'proof', 'selftest'))
+    parser.add_argument('--mode', required=True, choices=('probe', 'proof', 'publish', 'selftest'))
     parser.add_argument('--tmp', required=True)
     args = parser.parse_args()
     if args.mode == 'selftest':
@@ -305,7 +343,7 @@ def main():
         print('D01_V084_STATIC_IDENTITY_POSITIVE=PASS')
         return
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-    exact_pr_event(event, 'proof')
+    exact_pr_event(event, 'publish' if args.mode == 'publish' else 'proof')
     exact_control(event)
     read_token = os.environ['VF_PRIVATE_READ_TOKEN']
     require(bool(read_token), 'EXISTING_PRIVATE_READ_TOKEN')
@@ -323,7 +361,12 @@ def main():
     require(not root.exists(), 'FRESH_PRIVATE_TMP')
     root.mkdir(parents=True, mode=0o700)
     packages = verify_private_hold_checkout(Path('private-hold'), root / 'packages')
-    print('D01_V084_PUBLIC_RUNNER_PRIVATE_TRANSIENT_PROOF=PASS_NO_RELEASE')
+    if args.mode == 'publish':
+        require(execute('git', '-C', 'private-hold', 'rev-parse', 'HEAD') == HOLD_COMMIT, 'EXACT_PUBLISH_HOLD')
+        source_proofs(read_token)
+        release_exact(write_token, packages)
+    else:
+        print('D01_V084_PUBLIC_RUNNER_PRIVATE_TRANSIENT_PROOF=PASS_NO_RELEASE')
 
 if __name__ == '__main__':
     try:
