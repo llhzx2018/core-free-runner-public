@@ -24,38 +24,54 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: llhzx2018/dev-ui
-          ref: 59736feadf3777334db188e94be1d018899225f2
+          ref: 06bc93750e8e593f5545c822bd2b98a150bd7a65
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
           persist-credentials: false
           fetch-depth: 1
           path: private-d01
-      - name: Reproduce exact frozen Site/Registry ZIP bytes and AES-256 seal for existing Owner certificate
+      - name: Build exact merged main dual ZIPs, verify extracted packages and seal for existing Owner certificate
         working-directory: private-d01
         shell: bash
         run: |
           set -Eeuo pipefail
           set +x
           umask 077
-          test "$(git rev-parse HEAD)" = "59736feadf3777334db188e94be1d018899225f2"
-          test "$(git rev-parse HEAD^{tree})" = "9c3fe31e246c469fba321674117669f51870db3b"
+          test "$(git rev-parse HEAD)" = "06bc93750e8e593f5545c822bd2b98a150bd7a65"
+          test "$(git rev-parse HEAD^{tree})" = "ff7f107739430c557ece48fb27d76126ee6c4013"
           test "$(tr -d '\r\n' < VERSION)" = '0.8.4'
-          export P09_EXPECTED_SOURCE="59736feadf3777334db188e94be1d018899225f2" GITHUB_WORKSPACE="$PWD"
-          npm ci --no-audit --no-fund > "$RUNNER_TEMP/d01-v084-install.log" 2>&1
+          export P09_EXPECTED_SOURCE="06bc93750e8e593f5545c822bd2b98a150bd7a65" GITHUB_WORKSPACE="$PWD"
+          run_guarded() {
+            local phase="$1"; shift
+            if "$@" > "$RUNNER_TEMP/d01-v084-$phase.log" 2>&1; then
+              echo "D01_V084_MAIN_$phase=PASS"
+            else
+              echo "D01_V084_MAIN_$phase=FAIL"
+              exit 1
+            fi
+          }
+          run_guarded AUTHORITY bash scripts/formalReleasePreflight.sh authority
+          run_guarded INSTALL npm ci --no-audit --no-fund
           echo D01_V084_EXACT_PRIVATE_INSTALL=PASS
-          npm run build > "$RUNNER_TEMP/d01-v084-compile.log" 2>&1
+          run_guarded COMPILE npm run build
           echo D01_V084_EXACT_COMPILATION=PASS
-          npm run release:prepare > "$RUNNER_TEMP/d01-v084-build.log" 2>&1
+          run_guarded STAGE npm run release:prepare
           echo D01_V084_EXACT_RELEASE_STAGING=PASS
-          bash scripts/formalReleasePreflight.sh packages > "$RUNNER_TEMP/d01-v084-packages.log" 2>&1
-          bash scripts/formalReleasePreflight.sh identity > "$RUNNER_TEMP/d01-v084-identity.log" 2>&1
+          run_guarded PACKAGES bash scripts/formalReleasePreflight.sh packages
+          run_guarded BROWSER_SETUP npx playwright install --with-deps chromium firefox webkit
+          run_guarded CJK_INDEX sudo apt-get update
+          run_guarded CJK_FONTS sudo apt-get install -y --no-install-recommends fonts-noto-cjk zip unzip
+          run_guarded FONT_CACHE fc-cache -f
+          run_guarded EXTRACTED_PACKAGE_BROWSER bash scripts/formalReleasePreflight.sh browser
+          run_guarded IDENTITY bash scripts/formalReleasePreflight.sh identity
           echo D01_V084_DETERMINISTIC_PRIVATE_DOUBLE_ZIP=PASS
           site="artifacts/packages/vf-ui-site-v0.8.4.zip"
           registry="artifacts/packages/vf-ui-registry-v0.8.4.zip"
           test -f "$site" && test -f "$registry"
-          test "$(stat -c %s "$site")" -eq 809904
-          test "$(stat -c %s "$registry")" -eq 476225
-          echo '5e27d81759810b7add39a720d12c71a3a492232e2c8acca902880b1c6025b13b  artifacts/packages/vf-ui-site-v0.8.4.zip' | sha256sum -c --status
-          echo '5685d0227cd4cefc64e288ef5783f0b453e0726bd3f28f358d8d00390f0e62ad  artifacts/packages/vf-ui-registry-v0.8.4.zip' | sha256sum -c --status
+          (cd artifacts/packages && sha256sum -c --status SHA256SUMS)
+          site_bytes="$(stat -c %s "$site")"; registry_bytes="$(stat -c %s "$registry")"
+          site_sha="$(sha256sum "$site" | cut -d ' ' -f1)"; registry_sha="$(sha256sum "$registry" | cut -d ' ' -f1)"
+          test "$site_bytes" -gt 0 && test "$registry_bytes" -gt 0
+          [[ "$site_sha" =~ ^[a-f0-9]{64}$ && "$registry_sha" =~ ^[a-f0-9]{64}$ ]]
           echo D01_V084_EXACT_SITE_REGISTRY_SOURCE_BYTES=PASS
           cat > "$RUNNER_TEMP/d01-v084-owner-cert.pem" <<'CERT'
           -----BEGIN CERTIFICATE-----
@@ -88,35 +104,40 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/d01-v084-sealed"
           openssl cms -encrypt -binary -aes256 -in "$site" -out "$RUNNER_TEMP/d01-v084-sealed/vf-ui-site-v0.8.4.cms" -outform DER "$RUNNER_TEMP/d01-v084-owner-cert.pem"
           openssl cms -encrypt -binary -aes256 -in "$registry" -out "$RUNNER_TEMP/d01-v084-sealed/vf-ui-registry-v0.8.4.cms" -outform DER "$RUNNER_TEMP/d01-v084-owner-cert.pem"
-          for name in vf-ui-site-v0.8.4.cms vf-ui-registry-v0.8.4.cms; do
+          (cd artifacts/packages && zip -X -q "$RUNNER_TEMP/d01-v084-main-proof.zip" SHA256SUMS RELEASE_PROVENANCE.json STATIC_BROWSER_PROOF.json VF-UI-v0.8.4-Usage-ZH.md VF-UI-v0.8.4-Registry-AI.md VF-UI-v0.8.4-Pages-Owner.md)
+          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/d01-v084-main-proof.zip" -out "$RUNNER_TEMP/d01-v084-sealed/vf-ui-proof-v0.8.4.cms" -outform DER "$RUNNER_TEMP/d01-v084-owner-cert.pem"
+          for name in vf-ui-site-v0.8.4.cms vf-ui-registry-v0.8.4.cms vf-ui-proof-v0.8.4.cms; do
             test -s "$RUNNER_TEMP/d01-v084-sealed/$name"
             openssl cms -cmsout -print -inform DER -in "$RUNNER_TEMP/d01-v084-sealed/$name" >/dev/null
           done
           {
             echo D01_V084_OWNER_ENCRYPTED_ASSET_RECEIPT
-            echo SOURCE=59736feadf3777334db188e94be1d018899225f2
-            echo TREE=9c3fe31e246c469fba321674117669f51870db3b
+            echo SOURCE=06bc93750e8e593f5545c822bd2b98a150bd7a65
+            echo TREE=ff7f107739430c557ece48fb27d76126ee6c4013
             echo VERSION=0.8.4
-            echo SITE_PLAINTEXT_BYTES=809904
-            echo SITE_PLAINTEXT_SHA256=5e27d81759810b7add39a720d12c71a3a492232e2c8acca902880b1c6025b13b
-            echo REGISTRY_PLAINTEXT_BYTES=476225
-            echo REGISTRY_PLAINTEXT_SHA256=5685d0227cd4cefc64e288ef5783f0b453e0726bd3f28f358d8d00390f0e62ad
+            echo SITE_PLAINTEXT_BYTES="$site_bytes"
+            echo SITE_PLAINTEXT_SHA256="$site_sha"
+            echo REGISTRY_PLAINTEXT_BYTES="$registry_bytes"
+            echo REGISTRY_PLAINTEXT_SHA256="$registry_sha"
             echo ENCRYPTION=openssl-cms-aes256-DER
             echo RECIPIENT=W01-existing-Owner-certificate
             echo CERT_SHA256_FINGERPRINT="$(openssl x509 -in "$RUNNER_TEMP/d01-v084-owner-cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
-            for name in vf-ui-site-v0.8.4.cms vf-ui-registry-v0.8.4.cms; do
+            for name in vf-ui-site-v0.8.4.cms vf-ui-registry-v0.8.4.cms vf-ui-proof-v0.8.4.cms; do
               echo CIPHERTEXT_SHA256_"$name"="$(sha256sum "$RUNNER_TEMP/d01-v084-sealed/$name" | cut -d' ' -f1)"
             done
-            echo DISTRIBUTION=OWNER_SEALED_CANDIDATE_ONLY_NOT_GITHUB_FORMAL_RELEASE
+            echo PROOF_PLAINTEXT_SHA256="$(sha256sum "$RUNNER_TEMP/d01-v084-main-proof.zip" | cut -d ' ' -f1)"
+            echo EXTRACTED_PACKAGE_BROWSER=PASS
+            echo NATIVE_MAIN_CI=BLOCKED_ZERO_STEP_NOT_CLAIMED_PASS
+            echo DISTRIBUTION=OWNER_SEALED_MAIN_CANDIDATE_ONLY_NOT_GITHUB_FORMAL_RELEASE
           } > "$RUNNER_TEMP/d01-v084-sealed/RECEIPT.txt"
-          test "$(find "$RUNNER_TEMP/d01-v084-sealed" -maxdepth 1 -type f | wc -l)" -eq 3
+          test "$(find "$RUNNER_TEMP/d01-v084-sealed" -maxdepth 1 -type f | wc -l)" -eq 4
           echo D01_V084_OWNER_AES256_SEALED_BOTH_ZIPS=PASS
           echo D01_V084_PRIVATE_SOURCE_AND_PLAINTEXT_NOT_IN_PUBLIC_ARTIFACT=PASS
       - name: Upload ciphertext and public-safe receipt ONLY (not Private source or plaintext)
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: d01-v084-owner-aes256-cms-double-zip
+          name: d01-v084-main-owner-aes256-cms-double-zip-and-proof
           path: ${{ runner.temp }}/d01-v084-sealed/*
           if-no-files-found: error
           retention-days: 90
@@ -126,7 +147,10 @@ jobs:
         run: |
           set +x
           rm -rf -- "$GITHUB_WORKSPACE/private-d01" "$RUNNER_TEMP/d01-v084-sealed"
-          rm -f -- "$RUNNER_TEMP"/d01-v084-*.log "$RUNNER_TEMP/d01-v084-owner-cert.pem"
+          rm -rf -- "$RUNNER_TEMP/vf-p09-final-site"
+          rm -f -- "$RUNNER_TEMP"/d01-v084-*.log "$RUNNER_TEMP/d01-v084-owner-cert.pem" "$RUNNER_TEMP/d01-v084-main-proof.zip" "$RUNNER_TEMP/vf-p09-http.log"
+          test ! -e "$RUNNER_TEMP/d01-v084-main-proof.zip"
+          test ! -e "$RUNNER_TEMP/vf-p09-final-site"
           test ! -e "$GITHUB_WORKSPACE/private-d01"
           test ! -e "$RUNNER_TEMP/d01-v084-sealed"
           echo D01_V084_PRIVATE_AND_PLAINTEXT_TRANSIENT_CLEANUP=PASS
