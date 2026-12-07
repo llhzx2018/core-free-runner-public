@@ -349,6 +349,44 @@ def write_files(root, files):
             f.write(data)
 
 
+def verify_d01_public_files(verifier, site, files):
+    # node -e has no script filename. Supply a fixed adapter argv[1] so that
+    # the issued module's CLI guard cannot mistake import for direct execution.
+    js = r'''
+import {pathToFileURL} from "node:url";
+try {
+  const m = await import(pathToFileURL(process.argv[2]));
+  console.log(JSON.stringify(m.publicFiles(process.argv[3])));
+} catch (e) {
+  const codes = new Map([
+    ["public site symlink rejected", "SYMLINK"],
+    ["unexpected public directory", "DIRECTORY"],
+    ["unexpected public file", "PATH"],
+    ["potential credential in approved public file", "CREDENTIAL"],
+    ["incomplete compiled public site", "INVENTORY"]
+  ]);
+  console.error(codes.get(e?.message) || "MODULE_OR_IO");
+  process.exitCode = 1;
+}
+'''
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    proc = subprocess.run(["node", "--input-type=module", "-e", js, "--",
+                           "vf-public-files-adapter", str(verifier), str(site)],
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode:
+        allowed = {b"SYMLINK", b"DIRECTORY", b"PATH", b"CREDENTIAL", b"INVENTORY", b"MODULE_OR_IO"}
+        code = proc.stderr.strip()
+        print("D01_OWNING_PUBLIC_FILES_DENIED:" + (code.decode() if code in allowed else "UNCLASSIFIED_EXIT"))
+        deny("D01_OWNING_PUBLIC_FILES_FAILED")
+    try:
+        actual = json.loads(proc.stdout)
+    except (ValueError, UnicodeError):
+        deny("D01_OWNING_PUBLIC_FILES_OUTPUT")
+    require(isinstance(actual, list) and all(isinstance(n, str) for n in actual)
+            and actual == sorted(files), "D01_OWNING_PUBLIC_FILES_INVENTORY")
+    print("D01_OWNING_PUBLIC_FILES=PASS;FILES=" + str(len(actual)))
+
+
 def prepare_stage(source):
     q = request()
     require(command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip() == q["source"]
@@ -361,9 +399,7 @@ def prepare_stage(source):
         command("D01_OWNING_BUNDLE", [sys.executable, "-B", str(source / "scripts/verifyPagesBundle.py"),
                 "--release-dir", str(ROOT / "release"), "--site-dir", str(owning_site), "--version", q["version"],
                 "--source-commit", q["source"], "--source-tree", q["tree"]])
-        command("D01_OWNING_PUBLIC_FILES", ["node", "--input-type=module", "-e",
-                'import {pathToFileURL} from "node:url";const m=await import(pathToFileURL(process.argv[1]));m.publicFiles(process.argv[2]);',
-                str(source / "scripts/verifyPagesAccess.mjs"), str(owning_site)])
+        verify_d01_public_files(source / "scripts/verifyPagesAccess.mjs", owning_site, files)
         require({p.relative_to(owning_site).as_posix(): p.read_bytes()
                  for p in owning_site.rglob("*") if p.is_file()} == files, "D01_OWNING_BYTES")
     else:
