@@ -1,0 +1,82 @@
+name: WEB01 exact Owner-approved Release metadata correction only
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/web01-release-metadata-only-20261208.yml'
+permissions:
+  contents: read
+concurrency:
+  group: web01-exact-app-060-dev-010-formal-release
+  cancel-in-progress: false
+jobs:
+  metadata:
+    if: ${{ github.repository == 'llhzx2018/system-runner-public' && github.repository_id == '1334918847' && github.actor_id == '211045687' && github.event.pull_request.user.login == 'llhzx2018' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main' && github.head_ref == 'temporary/web01-release-metadata-only-20261208' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Correct only approved target_commitish once and verify all preserved identities
+        env:
+          GH_TOKEN: ${{ secrets.VF_RELEASE_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          python3 -B - <<'PY'
+          import json,subprocess,re
+          base="repos/llhzx2018/site-web"
+          source="9712ef2f9a5fe9102a95ba703e13cf46e94eaabc"
+          tree="71b99cc77a244129c0d3d27a1d40876c21f1e50f"
+          rows={
+            473203480:("app-v0.6.0",{
+              848582764:(110213,"9ecec8339e1816912f0daf8f46f0705a079baf5de6711aa6f60aa7c884d243bb"),
+              848582765:(616,"e67680559eaeeac62e534de65896d60b016140e2d31e08f387d4f4fd42f83a35"),
+              848582766:(2528,"ba527c0ebdef4f1bbf65e0827e789538c7c28f3c284d246dde7caa3db174fc3e"),
+              848582767:(268,"8bcadf0f7e9db3a929ae5e3bee6b7ad44eea951824cc8641bc903213c73948e9")}),
+            473203545:("dev-v0.1.0",{
+              848582995:(819853,"159d8353b7a788d222343070f93387f4c16fa3fd9759f1a1b244eb9bbf8eb726"),
+              848582999:(616,"bf531b7a119f0ccbe1e142a8e2c559d39ec10a652183c85005e02cc37e7c8f69"),
+              848582998:(23739,"664b14527dcda4125a4658ead7c7aa2c88074dddd90560410c3d38558745b6c0"),
+              848583000:(268,"d9de8ffdb483ffca7b492e17f9166794fb1f2c0c86f9dd151c590f30bd622468")})}
+          def api(path,method="GET",args=()):
+              p=subprocess.run(["gh","api","--method",method,path,*args],capture_output=True,text=True,timeout=30)
+              if p.returncode:
+                  print("PUBLISHER_API_DENIED_OR_FAILED",method,re.findall(r"HTTP [0-9]{3}",p.stderr),flush=True)
+                  raise SystemExit(1)
+              return json.loads(p.stdout)
+          def guard(ok,label):
+              if not ok: print("METADATA_STOP",label,flush=True);raise SystemExit(1)
+          repo=api(base)
+          guard(repo["id"]==1482052934 and repo["private"] is True and repo["default_branch"]=="main","REPO")
+          guard(api(base+"/git/commits/"+source)["tree"]["sha"]==tree,"SOURCE_TREE")
+          def read(id):
+              tag,assets=rows[id]
+              x=api(base+"/releases/"+str(id))
+              guard(x["id"]==id and x["tag_name"]==tag and x["draft"] is False and x["prerelease"] is False and not x.get("immutable"),"RELEASE")
+              guard(api(base+"/git/ref/tags/"+tag)["object"]=={"sha":source,"type":"commit","url":"https://api.github.com/"+base+"/git/commits/"+source},"TAG")
+              guard(len(x["assets"])==4 and {a["id"]:(a["size"],a["digest"].removeprefix("sha256:")) for a in x["assets"]}==assets and all(a["state"]=="uploaded" for a in x["assets"]),"ASSETS")
+              return x
+          def unchanged(a,b):
+              def normalize(x):
+                  return {k:v for k,v in x.items() if k not in ("target_commitish","updated_at")}
+              return normalize(a)==normalize(b)
+          original={id:read(id) for id in rows}
+          latest=api(base+"/releases/latest")["id"]
+          guard(latest not in rows,"LATEST_BASELINE")
+          guard(all(x["target_commitish"] in ("main",source) for x in original.values()),"TARGET_BASELINE")
+          print("PUBLISHER_PREWRITE_EXACT_IDENTITIES=PASS;RELEASES=2;ASSETS=8;LATEST="+str(latest),flush=True)
+          for id in rows:
+              before=read(id)
+              guard(before==original[id],"BASELINE_CHANGED")
+              if before["target_commitish"]!=source:
+                  api(base+"/releases/"+str(id),"PATCH",("-f","target_commitish="+source))
+              after=read(id)
+              guard(unchanged(before,after),"OTHER_METADATA_CHANGED")
+              guard(api(base+"/releases/latest")["id"]==latest,"LATEST_CHANGED")
+              print("RELEASE_READBACK",id,"target_commitish",after["target_commitish"],"OTHER_METADATA_AND_ASSETS=UNCHANGED",flush=True)
+              if after["target_commitish"]!=source:
+                  print("TARGET_COMMITISH_UPDATE_IGNORED;STOP_NO_REPEAT_OR_SECOND_PATCH",flush=True)
+                  raise SystemExit(1)
+          guard(all(read(id)["target_commitish"]==source and unchanged(original[id],read(id)) for id in rows),"FINAL_READBACK")
+          print("BOTH_RELEASE_METADATA_CORRECTION=PASS;NO_TAG_OR_ASSET_WRITES;LATEST_UNCHANGED")
+          PY
