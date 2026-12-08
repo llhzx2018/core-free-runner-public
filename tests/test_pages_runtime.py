@@ -169,6 +169,15 @@ class Web01RenameIdentityTest(unittest.TestCase):
             gh.assert_not_called()
 
 class Web01ExecutionTest(unittest.TestCase):
+    def test_legacy_writer_stops_on_any_app_cutover_authority(self):
+        from scripts.pages_runtime import require_legacy_w01_writer
+        require_legacy_w01_writer(["S03_WEB01_WRITER_ACTIVE=dev", "", ""])
+        for index in range(3):
+            docs = ["", "", ""]
+            docs[index] = "S03_WEB01_WRITER_ACTIVE=app"
+            with self.assertRaisesRegex(ValueError, "WEB01_APP_WRITER_CUTOVER"):
+                require_legacy_w01_writer(docs)
+
     def test_wrong_provider_or_rollback_baseline_denied_before_upload(self):
         from unittest.mock import patch
         from scripts import pages_runtime as r

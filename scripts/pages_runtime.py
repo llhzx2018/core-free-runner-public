@@ -315,6 +315,13 @@ def recheck_web01_adoption(q):
                             for doc in documents for line in doc.splitlines()), "WEB01_LEGACY_CONTROL_STILL_ADOPTED")
 
 
+def require_legacy_w01_writer(documents):
+    # Once any live authority starts the App cutover, old mutable W01 entrypoints
+    # stop before obtaining deployment bytes. The historical fixed tag stays frozen.
+    require(not any("S03_WEB01_WRITER_ACTIVE=app" in doc.splitlines() for doc in documents),
+            "WEB01_APP_WRITER_CUTOVER")
+
+
 def recheck_authority():
     q = request()
     repo = q["repository"]
@@ -323,10 +330,14 @@ def recheck_authority():
     root = text_file(GOV, "CURRENT.md", q["gov"])
     require("D01/W01 长期受控 S03 Pages 执行路径" in root, "GOV_PAGES_NOT_EFFECTIVE")
     policy = "projects/current/P09_VF_UI/02_CURRENT.md" if q["target"] == "D01" else "projects/current/P10_VF_App/02_CURRENT.md"
-    require("S03 controlled Pages" in text_file(GOV, policy, q["gov"]), "GOV_PROJECT_PAGES")
-    for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md"):
-        require("S03_PAGES_EXECUTION_ADOPTED=YES" in text_file(repo, path, q["owning"]).splitlines(),
-                "OWNING_PAGES_NOT_EFFECTIVE")
+    gov_policy = text_file(GOV, policy, q["gov"])
+    require("S03 controlled Pages" in gov_policy, "GOV_PROJECT_PAGES")
+    owning_documents = [text_file(repo, path, q["owning"]) for path in
+                        ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md")]
+    for document in owning_documents:
+        require("S03_PAGES_EXECUTION_ADOPTED=YES" in document.splitlines(), "OWNING_PAGES_NOT_EFFECTIVE")
+    if q["target"] == "W01":
+        require_legacy_w01_writer([gov_policy, *owning_documents])
     if q["target"] == "W01" or q["target"] in WEB01_SITES:
         if q["target"] in WEB01_SITES:
             recheck_web01_adoption(q)
