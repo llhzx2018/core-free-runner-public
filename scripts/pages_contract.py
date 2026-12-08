@@ -77,6 +77,9 @@ def parse_request(body):
     match = REQUEST.fullmatch(body) if isinstance(body, str) else None
     require(match, "EXACT_REQUEST")
     result = dict(zip(FIELDS, match.groups()))
+    # Owner 2026-12-08: DEV01 standalone public Pages write/rollback is retired.
+    # Keep TARGETS["D01"] strictly as historical provider identity for prior evidence.
+    require(result["target"] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     result.update(zip(("repository", "repository_id", "pages_project"), TARGETS[result["target"]]))
     return result
 
