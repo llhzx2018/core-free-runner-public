@@ -13,10 +13,10 @@ from urllib.parse import urlencode,quote
 
 from scripts import pages_runtime as runtime
 from scripts import pages_fixed_control as fixed
-from scripts.pages_contract import require
+from scripts.pages_contract import require, web01_site_binding
 from scripts.pages_release_admission import (checked_site,verify_release_metadata,verify_handoff,
-    handoff_manifest,digest,w01_inventory,SECRET)
-from scripts.pages_readonly_target import _read_project,deployment_inventory,NoRedirect
+    handoff_manifest,digest,w01_inventory,SECRET,verify_release,verify_web01_build_manifest)
+from scripts.pages_readonly_target import _read_project,deployment_inventory,NoRedirect,project_identity
 
 W01="llhzx2018/site-products"
 POLICY="projects/current/P10_VF_App/02_CURRENT.md"
@@ -24,7 +24,10 @@ ROOT=runtime.ROOT
 
 def sync_request():
     q=runtime.request()
-    require(q.get("fixed_kind")=="sync" and q.get("target")=="W01" and q.get("repository")==W01,"HOURLY_REQUEST")
+    require(q.get("fixed_kind")=="sync" and
+            ((q.get("target")=="W01" and q.get("repository")==W01) or
+             (q.get("target")=="W01_APP" and q.get("repository")=="llhzx2018/site-web" and
+              q.get("pages_project")=="vf-app" and q.get("site_id")=="app")),"HOURLY_REQUEST")
     return q
 
 def authority():
@@ -48,6 +51,15 @@ def authority():
     for status in ("queued","in_progress","waiting","pending","requested"):
         require(runtime.gh(base+"/actions/workflows/sync.yml/runs?"+urlencode({"status":status,"per_page":1})).get("total_count")==0,"HOURLY_NATIVE_ACTIVE")
     require(runtime.current(runtime.GOV)==gov and runtime.current(W01)==owning,"HOURLY_AUTHORITY_ADVANCED")
+    if q["target"]=="W01_APP":
+        rows=[line for line in current.splitlines() if re.fullmatch(r"S03_WEB01_PROJECT=app:[a-f0-9]{64}",line)]
+        require(len(rows)==1 and rows[0] in policy.splitlines(),"HOURLY_APP_PROJECT_IDENTITY")
+        q["project_sha256"]=rows[0].split(":")[1]
+        require(os.environ.get("EXPECTED_PROJECT_SHA256",q["project_sha256"])==q["project_sha256"],"HOURLY_PROJECT_DRIFT")
+        runtime.recheck_web01_adoption(q)
+        active="S03_WEB01_APP_HOURLY_ACTIVE=YES"
+        require(active in current.splitlines() and active in policy.splitlines(),"HOURLY_APP_NOT_AUTHORIZED")
+        runtime.put_output("project_sha256",q["project_sha256"])
     runtime.put_output("gov",gov);runtime.put_output("owning",owning)
     runtime.put_output("repository",runtime.canonical_repository(W01))
     print("W01_LIVE_AUTHORITY_AND_SINGLE_WRITER=PASS")
@@ -55,12 +67,15 @@ def authority():
 
 def provider():
     account,token=os.environ.get("CLOUDFLARE_ACCOUNT_ID"),os.environ.get("CLOUDFLARE_API_TOKEN")
-    p=_read_project("W01",account,token)
+    target=sync_request()["target"]
+    p=_read_project(target,account,token)
+    if target=="W01_APP":
+        require(project_identity(p)==os.environ.get("EXPECTED_PROJECT_SHA256"),"HOURLY_PROJECT_DRIFT")
     d,meta=runtime.canonical(p)
     source=meta.get("commit_hash")
     require(isinstance(source,str) and re.fullmatch(r"[0-9a-f]{40}",source),"HOURLY_CANONICAL_SOURCE")
     id=runtime.verify_canonical(p,source)
-    deployment_inventory("W01",account,token,expected_id=id)
+    deployment_inventory(target,account,token,expected_id=id)
     return source,id,account,token
 
 def read_provider():
@@ -82,7 +97,8 @@ def web_file(name):
     return data
 
 def marker(q):
-    return "S03_W01_DEPLOYED_TEMPLATE="+":".join(q[k] for k in ("source","tree","release","asset","sha256"))
+    prefix="S03_WEB01_APP_DEPLOYED_TEMPLATE=" if q.get("target")=="W01_APP" else "S03_W01_DEPLOYED_TEMPLATE="
+    return prefix+":".join(q[k] for k in ("source","tree","release","asset","sha256"))
 
 def approved_projection(current,policy,blobs):
     line="S03_W01_PROJECTION_BLOBS="+":".join(blobs)
@@ -103,19 +119,30 @@ def prepare(source_root):
     base=runtime.repo_path(W01)
     runtime.require_ancestor(W01,source,q["owning"])
     tags=runtime.command("W01_SOURCE_TAGS",["git","-C",str(source_root),"tag","--points-at",source]).decode().splitlines()
-    tags=[x for x in tags if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",x)]
+    new=q["target"]=="W01_APP"
+    prefix="app-v" if new else "v"
+    tags=[x for x in tags if re.fullmatch(prefix+r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",x)]
     require(len(tags)==1,"HOURLY_UNIQUE_FORMAL_TAG")
     tag=tags[0];release=runtime.gh(base+"/releases/tags/"+tag)
     name="vf-app-site-"+tag+".zip"; assets=[x for x in release.get("assets",[]) if x.get("name")==name]
     require(len(assets)==1,"HOURLY_EXACT_SITE_ASSET")
     asset=assets[0];commit=runtime.gh(base+"/git/commits/"+source)
-    q.update({"version":tag[1:],"source":source,"tree":commit["tree"]["sha"],"release":str(release["id"]),
+    q.update({"version":tag[len(prefix):],"source":source,"tree":commit["tree"]["sha"],"release":str(release["id"]),
               "asset":str(asset["id"]),"bytes":str(asset["size"]),"sha256":str(asset["digest"])[7:]})
     require(marker(q) in current.splitlines() and marker(q) in policy.splitlines(),"HOURLY_PRIOR_FORMAL_ONLINE_PROOF_REQUIRED")
-    verify_release_metadata(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release)
-    w01_inventory(q)
+    if new:
+        q.update(web01_site_binding(q["target"],q["version"]))
+        rows=[line for line in current.splitlines() if re.fullmatch(r"S03_WEB01_APP_RELEASE_PR=[1-9][0-9]{0,9}",line)]
+        require(len(rows)==1 and rows[0] in policy.splitlines(),"HOURLY_APP_FORMAL_PR")
+        q["pr"]=rows[0].split("=")[1]
+        verify_release(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release,
+                       runtime.gh(base+"/pulls/"+q["pr"]))
+    else:
+        verify_release_metadata(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release)
+        w01_inventory(q)
     private=ROOT/"issued";private.mkdir(mode=0o700)
     names={name,"RELEASE_PROVENANCE.json","SHA256SUMS"}
+    if new: names.add("site-manifest.json")
     args=["gh","release","download",tag,"--repo",base.removeprefix("repos/"),"--dir",str(private)]
     for n in sorted(names):args.extend(["--pattern",n])
     runtime.command("W01_ORIGINAL_DOWNLOAD",args)
@@ -125,16 +152,21 @@ def prepare(source_root):
         data=(private/n).read_bytes()
         require(len(rows)==1 and rows[0].get("size")==len(data) and rows[0].get("digest")=="sha256:"+digest(data),"HOURLY_ORIGINAL_BYTES")
     provenance=json.loads((private/"RELEASE_PROVENANCE.json").read_text())
-    require(all(provenance.get(k)==v for k,v in {"source":source,"tree":q["tree"],"version":q["version"],
-             "asset":name,"bytes":int(q["bytes"]),"sha256":q["sha256"]}.items()),"HOURLY_PROVENANCE")
+    if not new:
+        require(all(provenance.get(k)==v for k,v in {"source":source,"tree":q["tree"],"version":q["version"],
+                 "asset":name,"bytes":int(q["bytes"]),"sha256":q["sha256"]}.items()),"HOURLY_PROVENANCE")
     issued_source=ROOT/"issued-source"
     runtime.command("W01_ISSUED_TREE",["git","-C",str(source_root),"worktree","add","--detach",str(issued_source),source])
     require(runtime.command("W01_ISSUED_TREE",["git","-C",str(issued_source),"rev-parse","HEAD^{tree}"]).decode().strip()==q["tree"],"HOURLY_SOURCE_TREE")
     metadata=private/"release.json";metadata.write_text(json.dumps(release))
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
-    env["P10_ISSUED_SOURCE_ROOT"]=str(issued_source/"src/site")
-    runtime.command("W01_OWNING_ISSUED_VERIFY",[sys.executable,"-B","src/sync/issued_template.py",str(metadata),str(private/name)],cwd=source_root,env=env)
+    if not new:
+        env["P10_ISSUED_SOURCE_ROOT"]=str(issued_source/"src/site")
+        runtime.command("W01_OWNING_ISSUED_VERIFY",[sys.executable,"-B","src/sync/issued_template.py",str(metadata),str(private/name)],cwd=source_root,env=env)
     files=checked_site(q,private/name)
+    if new:
+        verify_web01_build_manifest(q,files,provenance,json.loads((private/"site-manifest.json").read_text()))
+        runtime.verify_web01_owning_receipt(q,issued_source,private/"RELEASE_PROVENANCE.json")
     for n,data in files.items():
         if n not in ("_headers","catalog.json"):
             require(web_file(n)==data,"HOURLY_ONLINE_TEMPLATE_DRIFT")
@@ -168,6 +200,7 @@ def load_stage():
         q[key]=os.environ[key.upper()]
     require(re.fullmatch(r"[0-9a-f]{40}",q["source"]) and re.fullmatch(r"[0-9a-f]{40}",q["tree"]) and
             re.fullmatch(r"[0-9a-f]{64}",q["sha256"]) and all(re.fullmatch(r"[1-9][0-9]{0,19}",q[k]) for k in ("release","asset","bytes")),"HOURLY_PLAN")
+    if q["target"]=="W01_APP": q.update(web01_site_binding(q["target"],q["version"]))
     handoff=ROOT/"handoff";require({p.name for p in handoff.iterdir()}=={"site","manifest.json"},"HOURLY_HANDOFF_INVENTORY")
     path=handoff/"manifest.json";require(path.is_file() and not path.is_symlink(),"HOURLY_MANIFEST")
     verify_handoff(q,handoff/"site",json.loads(path.read_bytes()),os.environ["EXPECTED_MANIFEST"])
@@ -195,7 +228,7 @@ def apply():
     ident=q.get("fixed_schedule") or q.get("fixed_comment")
     require(type(ident) is int and ident>0,"HOURLY_REQUEST_ID")
     marker="VF-S03-HOURLY-"+("schedule-" if q.get("fixed_schedule") else "owner-")+str(ident)
-    deployment_inventory("W01",account,token,expected_id=id,reject_marker=marker)
+    deployment_inventory(q["target"],account,token,expected_id=id,reject_marker=marker)
     work=ROOT/"provider-work";work.mkdir(mode=0o700)
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
     env.update({"CLOUDFLARE_ACCOUNT_ID":account,"CLOUDFLARE_API_TOKEN":token,"CI":"true","WRANGLER_SEND_METRICS":"false"})
@@ -213,10 +246,12 @@ def apply():
         except Exception:
             print("W01_AFTER_FAILURE_PROVIDER_STATE=NOT_PROVEN")
         raise
-    p=_read_project("W01",account,token)
+    p=_read_project(q["target"],account,token)
+    if q["target"]=="W01_APP":
+        require(project_identity(p)==os.environ.get("EXPECTED_PROJECT_SHA256"),"HOURLY_PROJECT_DRIFT")
     new=runtime.verify_canonical(p,source)
     require(new!=id and runtime.canonical(p)[1].get("commit_message")==marker,"HOURLY_PROVIDER_MARKER")
-    deployment_inventory("W01",account,token,expected_id=new)
+    deployment_inventory(q["target"],account,token,expected_id=new)
     verify_files(site)
     print("W01_AUTO_SYNC=UPDATED_VERIFIED")
 

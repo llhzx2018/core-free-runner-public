@@ -42,7 +42,11 @@ class FixedControlTest(unittest.TestCase):
             self.assertEqual(parse(rollback)[1]["to_deployment"],"fixture-456")
             with self.assertRaises(ValueError): parse(rollback.replace("FROM_SOURCE="+"d"*40,"FROM_SOURCE="+SHA))
             self.assertEqual(parse(f"{PREFIX} PROBE TARGET={target} GOV={SHA} OWNING={SHA} CONTROL={SHA}")[1]["target"],target)
-            with self.assertRaises(ValueError): parse(f"{PREFIX} SYNC TARGET={target} GOV={SHA} OWNING={SHA} CONTROL={SHA}")
+            sync=f"{PREFIX} SYNC TARGET={target} GOV={SHA} OWNING={SHA} CONTROL={SHA}"
+            if target=="W01_DEV":
+                with self.assertRaises(ValueError): parse(sync)
+            else:
+                self.assertEqual(parse(sync)[0],"sync")
 
     def test_tag_rules(self):
         stable_ruleset(rule())

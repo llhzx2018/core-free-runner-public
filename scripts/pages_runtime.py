@@ -291,7 +291,7 @@ def prove_d01_identity():
 
 
 def recheck_web01_adoption(q):
-    require(q.get("target") in WEB01_SITES and q.get("fixed_kind") in ("probe","deploy"),
+    require(q.get("target") in WEB01_SITES and q.get("fixed_kind") in ("probe","deploy","sync"),
             "WEB01_FIXED_MODE")
     marker = "S03_WEB01_SITE_ADOPTED=" + q["site_id"] + ":" + q["pages_project"]
     gov = text_file(GOV, "projects/current/P10_VF_App/02_CURRENT.md", q["gov"])
@@ -299,7 +299,7 @@ def recheck_web01_adoption(q):
     acceptance = text_file(q["repository"], "docs/authority/ACCEPTANCE_MATRIX.md", q["owning"])
     documents = (gov, owning, acceptance)
     require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
-    if q["fixed_kind"] == "deploy":
+    if q["fixed_kind"] in ("deploy","sync"):
         identity = "S03_WEB01_PROJECT=" + q["site_id"] + ":" + q["project_sha256"]
         writer = "S03_WEB01_WRITER_ACTIVE=" + q["site_id"]
         require(all(identity in s.splitlines() and writer in s.splitlines() for s in documents),
@@ -310,8 +310,9 @@ def recheck_web01_adoption(q):
         pinned_file(q["repository"], "tests/multisite.browser.mjs", q["owning"], rows[0].split("=")[1])
         # Never authorize the immutable legacy W01 writer and its replacement simultaneously.
         from scripts.pages_fixed_control import LEGACY_SOURCE
-        require(not any(line.startswith("S03_FIXED_PAGES_CONTROL="+LEGACY_SOURCE+":")
-                        for doc in documents for line in doc.splitlines()), "WEB01_LEGACY_CONTROL_STILL_ADOPTED")
+        if q["target"] == "W01_APP":
+            require(not any(line.startswith("S03_FIXED_PAGES_CONTROL="+LEGACY_SOURCE+":")
+                            for doc in documents for line in doc.splitlines()), "WEB01_LEGACY_CONTROL_STILL_ADOPTED")
 
 
 def recheck_authority():
@@ -428,6 +429,20 @@ try {
     print("D01_OWNING_PUBLIC_FILES=PASS;FILES=" + str(len(actual)))
 
 
+def verify_web01_owning_receipt(q, source, receipt):
+    # Owning schema + its reviewed build registry must agree with the
+    # independent trusted target map. No credentials in this process.
+    env = {k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
+    code = ("import json,sys;sys.path.insert(0,'scripts');from site_policy import site_by_id;"
+            "from site_lifecycle import validate_receipt;s=site_by_id(sys.argv[1]);"
+            "assert s['pages_project']==sys.argv[2] and s['tag_prefix']==sys.argv[1]+'-v';"
+            "assert s['sync_policy']==sys.argv[3];validate_receipt(s,json.load(open(sys.argv[4])));"
+            "print('WEB01_OWNING_CONTRACT=PASS')")
+    result = command("WEB01_OWNING_CONTRACT",[sys.executable,"-B","-c",code,q["site_id"],q["pages_project"],
+                     "hourly-reviewed-catalog" if q["site_id"]=="app" else "release-only",str(receipt)],cwd=source,env=env)
+    require(result.strip()==b"WEB01_OWNING_CONTRACT=PASS","WEB01_OWNING_RECEIPT_PROOF")
+
+
 def prepare_stage(source):
     q = request()
     require(command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip() == q["source"]
@@ -448,6 +463,7 @@ def prepare_stage(source):
         verify_web01_build_manifest(q, files,
             json.loads((private / "RELEASE_PROVENANCE.json").read_text()),
             json.loads((private / "site-manifest.json").read_text()))
+        verify_web01_owning_receipt(q,source,private/"RELEASE_PROVENANCE.json")
         if q["target"] == "W01_APP":
             env = {k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
             command("WEB01_APP_PUBLIC_PROJECTION", [sys.executable,"-B","-c",
