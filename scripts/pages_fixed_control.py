@@ -390,13 +390,7 @@ def private_authority():
         require(marker in runtime.text_file(q["repository"],path,q["owning"]).splitlines(),"FIXED_OWNING_ADOPTION_REQUIRED")
     require(runtime.current(runtime.GOV)==q["gov"] and runtime.current(q["repository"])==q["owning"],"FIXED_AUTHORITY_ADVANCED")
     if q["target"] in WEB01_SITES:
-        marker = "S03_WEB01_SITE_ADOPTED=" + q["site_id"] + ":" + q["pages_project"]
-        documents = [runtime.text_file(runtime.GOV, policy, q["gov"])] + [
-            runtime.text_file(q["repository"], path, q["owning"])
-            for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md")]
-        require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
-        if q["fixed_kind"] == "deploy":
-            require(False, "WEB01_DEPLOY_CHAIN_NOT_YET_ADOPTED")
+        runtime.recheck_web01_adoption(q)
     if q["fixed_kind"]=="deploy":
         runtime.recheck_authority()
     print("FIXED_LIVE_AUTHORITY=PASS")

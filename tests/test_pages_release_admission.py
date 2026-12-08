@@ -124,6 +124,48 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     checked_site(q, archive)
 
+    def test_web01_original_manifest_and_cross_site_handoff(self):
+        from scripts.pages_release_admission import W01_V5, web01_receipt, verify_web01_build_manifest, digest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.web01("W01_APP")
+            files={n:b"fixture" for n in W01_V5}
+            files["index.html"]=b"noindex"
+            files["robots.txt"]=b"Disallow: /"
+            files["_headers"]=b"content-security-policy x-content-type-options noindex"
+            archive,q=self.archive(root,files)
+            self.assertEqual(checked_site(q,archive),files)
+            receipt=web01_receipt(q)
+            manifest={"schema":"vf.web.candidate-public/1","site_id":"app","version":q["version"],
+                      "status":"candidate","file_count":len(files),"bytes":int(q["bytes"]),"sha256":q["sha256"],
+                      "files":{n:{"bytes":len(data),"sha256":digest(data)} for n,data in files.items()}}
+            verify_web01_build_manifest(q,files,receipt,manifest)
+            with self.assertRaises(ValueError): verify_web01_build_manifest(q,files,{**receipt,"site_id":"dev"},manifest)
+            with self.assertRaises(ValueError): verify_web01_build_manifest(q,files,receipt,{**manifest,"file_count":1})
+            stage=root/"static";stage.mkdir()
+            for n,data in files.items(): (stage/n).write_bytes(data)
+            handoff=handoff_manifest(q,files)
+            sha=digest(json.dumps(handoff,sort_keys=True,separators=(",",":")).encode())
+            self.assertEqual(verify_handoff(q,stage,handoff,sha),len(files))
+            with self.assertRaises(ValueError): verify_handoff({**q,"release":"999"},stage,handoff,sha)
+            with self.assertRaises(ValueError): checked_site({**q,"target":"W01_DEV"},archive)
+
+    def test_web01_dev_formal_identity_and_archive_isolation(self):
+        self.web01("W01_DEV")
+        files={"index.html":b"noindex","robots.txt":b"Disallow: /",
+               "_headers":b"content-security-policy x-content-type-options noindex",
+               "release.json":json.dumps({"site_id":"dev","version":"0.8.4","status":"formal-eligible"}).encode(),
+               "assets/app.js":b"fixture","assets/theme.css":b"fixture"}
+        with tempfile.TemporaryDirectory() as tmp:
+            archive,q=self.archive(Path(tmp),files)
+            self.assertEqual(checked_site(q,archive),files)
+        for patch in ({"release.json":b'{"site_id":"dev","version":"0.8.4-dev.1","status":"development-candidate"}'},
+                      {"assets/registry.json":b"fixture"},{"assets/app.js.map":b"fixture"},
+                      {"catalog.json":b"fixture"},{"assets/../bad.js":b"fixture"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                archive,q=self.archive(Path(tmp),{**files,**patch})
+                with self.assertRaises(ValueError): checked_site(q,archive)
+
     def test_duplicate_or_wrong_asset(self):
         for patch in ({"id": 1}, {"size": 1}, {"digest": "sha256:"+"d"*64}, {"state": "new"}):
             r = copy.deepcopy(self.release)

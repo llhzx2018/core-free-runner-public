@@ -166,6 +166,20 @@ class PagesReadonlyTargetTest(unittest.TestCase):
         self.assertEqual(deployment_inventory("D01",self.account,self.token,opener=Transport(payload),
                                              reject_marker="VF-S03-FIXED-OWNER-124"),1)
 
+    def test_rollback_historical_exact_source(self):
+        row={"id":"fixture-123","url":"https://abc.vf-dev.pages.dev","environment":"production",
+             "is_skipped":False,"latest_stage":{"status":"success"},
+             "deployment_trigger":{"type":"ad_hoc","metadata":{"branch":"main","commit_hash":"a"*40}}}
+        payload={"success":True,"result":[row]}
+        self.assertEqual(deployment_inventory("W01_DEV",self.account,self.token,expected_id=row["id"],
+                         expected_source="a"*40,opener=Transport(payload)),1)
+        with self.assertRaisesRegex(Denied,"ROLLBACK_HISTORICAL_SOURCE"):
+            deployment_inventory("W01_DEV",self.account,self.token,expected_id=row["id"],
+                         expected_source="b"*40,opener=Transport(payload))
+        with self.assertRaises(Denied):
+            deployment_inventory("W01_APP",self.account,self.token,expected_id=row["id"],
+                         expected_source="a"*40,opener=Transport(payload))
+
     def test_deployment_inventory_403_never_retried(self):
         transport = Transport({}, status=403)
         with self.assertRaisesRegex(Denied, "PROVIDER_HTTP_403"):

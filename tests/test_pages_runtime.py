@@ -167,3 +167,21 @@ class Web01RenameIdentityTest(unittest.TestCase):
         with patch("scripts.pages_runtime.gh") as gh:
             with self.assertRaises(ValueError): canonical_repository("other/site-web")
             gh.assert_not_called()
+
+class Web01ExecutionTest(unittest.TestCase):
+    def test_wrong_provider_or_rollback_baseline_denied_before_upload(self):
+        from unittest.mock import patch
+        from scripts import pages_runtime as r
+        q={"target":"W01_DEV","pages_project":"vf-dev","source":"a"*40,
+           "action":"rollback","from_source":"b"*40,"from_deployment":"fixture-123",
+           "to_deployment":"fixture-456","project_sha256":"c"*64,
+           "fixed_kind":"deploy","fixed_comment":123}
+        project={"id":"fixture-project","canonical_deployment":{}}
+        with patch.object(r,"check_handoff",return_value=(q,Path("/nonexistent"))), \
+             patch.object(r,"_read_project",return_value=project), \
+             patch.object(r,"deployment_inventory"),patch.object(r,"command") as call:
+            with self.assertRaisesRegex(ValueError,"WEB01_PROVIDER_PROJECT_DRIFT"): r.deploy()
+            call.assert_not_called()
+            q["project_sha256"]=r.project_identity(project)
+            with self.assertRaises(ValueError): r.deploy()
+            call.assert_not_called()

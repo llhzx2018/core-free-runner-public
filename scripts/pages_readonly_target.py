@@ -84,7 +84,7 @@ def project_identity(project):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def deployment_inventory(target, account, token, expected_id=None, allow_empty=False, opener=None, reject_marker=None):
+def deployment_inventory(target, account, token, expected_id=None, allow_empty=False, opener=None, reject_marker=None, expected_source=None):
     slug = TARGETS.get(target)
     if not slug or not re.fullmatch(r"[0-9a-fA-F]{32}", account or "") or not token:
         raise Denied("FIXED_PROJECT_OR_CREDENTIAL_MISSING")
@@ -146,6 +146,13 @@ def deployment_inventory(target, account, token, expected_id=None, allow_empty=F
             if not isinstance(identity, str) or identity in seen:
                 raise Denied("DEPLOYMENT_ID_DUPLICATE")
             seen.add(identity)
+            if expected_source is not None and identity == expected_id:
+                meta = (row.get("deployment_trigger") or {}).get("metadata") or {}
+                if (row.get("environment") != "production" or row.get("is_skipped") is not False
+                        or (row.get("latest_stage") or {}).get("status") != "success"
+                        or (row.get("deployment_trigger") or {}).get("type") != "ad_hoc"
+                        or meta.get("branch") != "main" or meta.get("commit_hash") != expected_source):
+                    raise Denied("ROLLBACK_HISTORICAL_SOURCE")
             native_host(row.get("url"))
             for alias in row.get("aliases") or []:
                 native_host(alias, alias=True)
