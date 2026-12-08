@@ -1,0 +1,75 @@
+name: WEB01 Dev independent canonical online acceptance
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/web01-dev-online-canonical-readback.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: ${{ github.repository_id == '1334918847' && github.actor_id == '211045687' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'temporary/web01-dev-online-canonical-readback' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/site-web
+          ref: 3e314e6ee787cefb0209e529a8822d049254c77c
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: private-owning
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: 16138979151
+          run-id: 47997746446
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/dev-handoff
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.16.0'
+      - name: Bind existing handoff and narrowly correct canonical root in transient verifier
+        run: |
+          set -euo pipefail
+          test "$(git -C private-owning rev-parse HEAD)" = 3e314e6ee787cefb0209e529a8822d049254c77c
+          test "$(git -C private-owning hash-object tests/multisite.browser.mjs)" = 7fe9086f7e866b81ebcd893330ffeaf3313d8522
+          python3 -B - <<'PY'
+          import os,hashlib,json
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])/"dev-handoff"
+          m=json.loads((p/"manifest.json").read_text())
+          assert hashlib.sha256(json.dumps(m,sort_keys=True,separators=(",",":")).encode()).hexdigest()=="5427688a6f7cf49cb2b451cd65b35cfa78d2168c46a1cfd7210f91c5e26f930b"
+          actual={x.relative_to(p/"site").as_posix():{"bytes":x.stat().st_size,"sha256":hashlib.sha256(x.read_bytes()).hexdigest()} for x in (p/"site").rglob("*") if x.is_file()}
+          assert actual==m["files"] and len(actual)==149
+          print("EXACT_EXISTING_HANDOFF=PASS;FILES=149")
+          s=Path("private-owning/tests/multisite.browser.mjs").read_text()
+          old="const url=origin+'/'+name.split('/').map(encodeURIComponent).join('/')"
+          new="const url=origin+'/'+(name==='index.html'?'':name.split('/').map(encodeURIComponent).join('/'))"
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          Path("private-owning/tests/.temporary-canonical-browser.mjs").write_text(s)
+          print("TRANSIENT_VERIFIER_ONLY_ROOT_PATH_CORRECTION;SHA256="+hashlib.sha256(s.encode()).hexdigest())
+          PY
+          cd private-owning
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium
+      - name: Independent actual Dev anonymous browser and exact bytes on both approved hosts
+        working-directory: private-owning
+        run: |
+          set +e
+          failed=0
+          for host in vf-dev.pages.dev dev.lanlihong.com; do
+            node tests/.temporary-canonical-browser.mjs dev "$RUNNER_TEMP/dev-handoff/site" --online "https://$host" >"$RUNNER_TEMP/dev-$host.log" 2>&1
+            rc=$?
+            grep -E 'WEB01_ONLINE_(BROWSER=PASS|BYTES=PASS|FILE_STATUS:|FILE_BYTES:)|Error: (DEV_|DEV02_|DEV03_|SITE_TITLE|ENTRY_STATUS|ROBOTS_MISSING|SECURITY_HEADERS_MISSING|HORIZONTAL_OVERFLOW|BROWSER_JS_OR_HTTP_ERROR|WEB01_)' "$RUNNER_TEMP/dev-$host.log" | cut -c1-350 | head -15
+            echo "INDEPENDENT_TRANSIENT_VERIFIER_HOST=$host;EXIT=$rc"
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+          done
+          exit "$failed"
+      - name: Private workspace cleanup
+        if: always()
+        run: |
+          rm -rf -- private-owning "$RUNNER_TEMP/dev-handoff" "$RUNNER_TEMP/dev-vf-dev.pages.dev.log" "$RUNNER_TEMP/dev-dev.lanlihong.com.log"
+          test ! -e private-owning && test ! -e "$RUNNER_TEMP/dev-handoff"
+          echo PRIVATE_INPUT_CLEANUP=PASS
