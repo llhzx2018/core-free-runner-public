@@ -87,9 +87,32 @@ jobs:
           set +x
           umask 077
           cd private-owning
-          python3 -B scripts/site_formal.py --site app --version 0.6.1 \
-            --catalog "$RUNNER_TEMP/app061/catalog.json" \
-            --out "$RUNNER_TEMP/app061/formal"
+          # Same original builder, one pass. Expose only bounded sanitized
+          # subprocess failure location, not full stderr/private data.
+          python3 -B - "$RUNNER_TEMP/app061/catalog.json" "$RUNNER_TEMP/app061/formal" <<'PY'
+          import os,subprocess,sys,re
+          sys.path.insert(0,"scripts")
+          import site_build
+          from site_policy import SiteDenied
+          def pinpoint(cmd,cwd,env=None,timeout=600):
+              p=subprocess.run(cmd,cwd=cwd,env=env or site_build.clean_env(),
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+              if p.returncode!=0:
+                  stage="VITE" if any("vite" in str(x) for x in cmd) else "BUILD_SITE"
+                  issue=p.stderr.decode("utf-8","replace").splitlines()
+                  tail="; ".join(issue[-4:])[-460:]
+                  tail=re.sub(r"/(?:home|tmp)/[^ \t;:]+","[REDACTED_PATH]",tail)
+                  tail=re.sub(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+","[REDACTED]",tail)
+                  print("WEB01_APP061_BUILD_FAIL_STAGE="+stage+";CODE="+str(p.returncode),
+                        file=sys.stderr)
+                  print("WEB01_APP061_BUILD_SAFE_DIAGNOSTIC="+tail,file=sys.stderr)
+                  raise SiteDenied("WEB01_BUILD_DENIED:SUBPROCESS_"+stage)
+          site_build.run=pinpoint
+          from site_formal import main
+          sys.argv=["site_formal","--site","app","--version","0.6.1",
+                    "--catalog",sys.argv[1],"--out",sys.argv[2]]
+          main()
+          PY
           python3 -B - <<'PY'
           from pathlib import Path
           import os,json,hashlib,zipfile,sys
