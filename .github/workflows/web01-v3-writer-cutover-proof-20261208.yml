@@ -1,0 +1,131 @@
+name: WEB01 exact writer cutover candidate proof (temporary)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - '.github/workflows/web01-v3-writer-cutover-proof-20261208.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: ${{ github.repository == 'llhzx2018/system-runner-public' && github.repository_id == '1334918847' && github.actor_id == '211045687' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'temporary/web01-v3-writer-cutover-proof-20261208' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fd6b6db00993ab596a42fe8a571b9bba1019fbb5
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/gov-doc
+          ref: f833a69a6fb2a81eae047d06f2b8abb7de547305
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: gov-private
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/site-web
+          ref: 22f9239b479ea746ec23e9895d0da7107e959c97
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: web-private
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact candidate identity, GOV gates and actual fixed parser positive and negative fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          test "$(git rev-parse HEAD)" = fd6b6db00993ab596a42fe8a571b9bba1019fbb5
+          test "$(git -C gov-private rev-parse HEAD)" = f833a69a6fb2a81eae047d06f2b8abb7de547305
+          test "$(git -C gov-private rev-parse HEAD^{tree})" = 8aefa7f0676cf1cde57a63ba07683cdff9e8e355
+          test "$(git -C web-private rev-parse HEAD)" = 22f9239b479ea746ec23e9895d0da7107e959c97
+          test "$(git -C web-private rev-parse HEAD^{tree})" = d980b83c27e65944b235ce9ea101226b1eff7159
+          test "$(cat web-private/VERSION)" = 0.5.0
+          export PR_BODY
+          PR_BODY="$(printf '%s\n' 'PUBLIC_AUTHORITY_IMPACT: UPDATED' 'AFFECTED_DOMAINS: GIT,API_PROVIDER,SECURITY,CRON_JOB' 'IMPACT_REASON: Replace WEB01 legacy v2 adoption with the protected v3 two-site exclusive writer candidate; preserve all runtime, separate Production and hourly gates.')"
+          python3 -B gov-private/governance/public-authority/tools/global_closure_lint.py --root gov-private --git-base 20b7e5b4d10fcb1e1beb8b6987a07e092287329d --git-head f833a69a6fb2a81eae047d06f2b8abb7de547305
+          python3 -B gov-private/governance/public-authority/tools/current_dependency_lint.py --root gov-private --git-base 20b7e5b4d10fcb1e1beb8b6987a07e092287329d --git-head f833a69a6fb2a81eae047d06f2b8abb7de547305
+          python3 -B - <<'PY'
+          import subprocess
+          from pathlib import Path
+          from unittest.mock import patch
+          from scripts import pages_runtime as rt
+          from scripts.pages_fixed_control import LEGACY_SOURCE
+          from scripts.pages_contract import WEB01_SITES, web01_site_binding
+          def git(root,*args):
+              return subprocess.check_output(["git","-C",root,*args],text=True).strip()
+          assert git("gov-private","diff","--name-only","HEAD^","HEAD").splitlines()==["projects/current/P10_VF_App/02_CURRENT.md"]
+          assert git("web-private","diff","--name-only","HEAD^","HEAD").splitlines()==["docs/authority/ACCEPTANCE_MATRIX.md","docs/authority/CURRENT.md"]
+          paths=("projects/current/P10_VF_App/02_CURRENT.md","docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md")
+          docs={p:Path(("gov-private/" if i==0 else "web-private/")+p).read_text() for i,p in enumerate(paths)}
+          control="S03_FIXED_PAGES_CONTROL=fd6b6db00993ab596a42fe8a571b9bba1019fbb5:aac6cf854bab6bd7e37214a1e30b8be4cf39287d"
+          verifier="7fe9086f7e866b81ebcd893330ffeaf3313d8522"
+          projects={"app":"ac1b47017daf7f332b85f5cc256d39af09c9651d92fb8c73d132cb2bf3f36d17","dev":"a779121d9208321126a02b34b08aeba29cfa658b294067f15177edaf22aa3457"}
+          assert git("web-private","rev-parse","HEAD:tests/multisite.browser.mjs")==verifier
+          for doc in docs.values():
+              rows=doc.splitlines()
+              assert rows.count(control)==1
+              assert not any(v.startswith("S03_FIXED_PAGES_CONTROL="+LEGACY_SOURCE+":") or v.startswith("S03_WEB01_APP_HOURLY_CONTROL=") for v in rows)
+              assert rows.count("S03_WEB01_ONLINE_VERIFIER="+verifier)==1
+              for site,fp in projects.items():
+                  assert rows.count("S03_WEB01_SITE_ADOPTED="+site+":vf-"+site)==1
+                  assert rows.count("S03_WEB01_WRITER_ACTIVE="+site)==1
+                  assert rows.count("S03_WEB01_PROJECT="+site+":"+fp)==1
+          assert "S03_PAGES_WRITER_ACTIVE=YES" in docs[paths[1]].splitlines()
+          assert all("S03_PAGES_EXECUTION_ADOPTED=YES" in docs[p].splitlines() for p in paths[1:])
+          def deny(fn, label):
+              try: fn()
+              except ValueError as ex: assert str(ex)==label,(str(ex),label)
+              else: raise AssertionError("missing rejection "+label)
+          def read(repo,path,ref): return docs[path]
+          def pin(repo,path,ref,blob):
+              assert path=="tests/multisite.browser.mjs" and blob==verifier
+          with patch.object(rt,"text_file",side_effect=read),patch.object(rt,"pinned_file",side_effect=pin):
+              for target in WEB01_SITES:
+                  q=web01_site_binding(target,"0.0.0")
+                  q.update(gov="f833a69a6fb2a81eae047d06f2b8abb7de547305",owning="22f9239b479ea746ec23e9895d0da7107e959c97",fixed_kind="deploy",project_sha256=projects[q["site_id"]])
+                  rt.recheck_web01_adoption(q)
+                  for path in paths:
+                      saved=docs[path]
+                      for marker,label in (("S03_WEB01_WRITER_ACTIVE="+q["site_id"],"WEB01_PROVIDER_AND_WRITER_ADOPTION"),("S03_WEB01_PROJECT="+q["site_id"]+":"+q["project_sha256"],"WEB01_PROVIDER_AND_WRITER_ADOPTION"),("S03_WEB01_ONLINE_VERIFIER="+verifier,"WEB01_ONLINE_VERIFIER_ADOPTION")):
+                          docs[path]=saved.replace(marker,"")
+                          deny(lambda:rt.recheck_web01_adoption(q),label)
+                      docs[path]=saved
+                  if target=="W01_APP":
+                      for path in paths:
+                          saved=docs[path]
+                          docs[path]+="\nS03_FIXED_PAGES_CONTROL="+LEGACY_SOURCE+":"+"0"*40+"\n"
+                          deny(lambda:rt.recheck_web01_adoption(q),"WEB01_LEGACY_CONTROL_STILL_ADOPTED")
+                          docs[path]=saved
+              deny(lambda:rt.require_legacy_w01_writer(list(docs.values())),"WEB01_APP_WRITER_CUTOVER")
+          print("EXACT_WRITER_CANDIDATES_AND_REAL_FIXED_PARSER=PASS;NO_HOURLY;NO_PRODUCTION")
+          PY
+      - name: Live old native writer stopped and no active runs (existing read-only credential)
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          python3 -B - <<'PY'
+          import subprocess,json
+          base="repos/llhzx2018/site-web/actions/workflows/sync.yml"
+          def get(path):
+              p=subprocess.run(["gh","api","--method","GET",path],capture_output=True,text=True,timeout=30)
+              if p.returncode: raise SystemExit("OLD_WRITER_METADATA_READ_DENIED")
+              return json.loads(p.stdout)
+          assert get(base)["state"]=="disabled_manually"
+          for state in ("queued","in_progress","waiting","pending","requested"):
+              n=get(base+"/runs?status="+state+"&per_page=1")["total_count"]
+              print("OLD_NATIVE_WRITER",state,n)
+              assert n==0
+          print("OLD_NATIVE_WRITER_DISABLED_AND_IDLE=PASS")
+          PY
+      - name: Always erase transient private checkouts
+        if: always()
+        run: |
+          rm -rf -- gov-private web-private
+          test ! -e gov-private && test ! -e web-private
+          echo TRANSIENT_PRIVATE_CHECKOUT_CLEANUP=PASS
