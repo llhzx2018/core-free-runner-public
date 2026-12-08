@@ -2,6 +2,7 @@
 """Candidate GET-only Pages target adapter; no provider write capability."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,7 +11,12 @@ from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-TARGETS = {"D01": "vf-ui", "W01": "vf-app"}
+if __package__ in (None, ""):
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.pages_contract import WEB01_SITES
+
+TARGETS = {"D01":"vf-ui","W01":"vf-app", **{k:v[1] for k,v in WEB01_SITES.items()}}
 MAX_RESPONSE = 2 * 1024 * 1024
 
 
@@ -66,7 +72,16 @@ def _read_project(target, account, token, opener=None):
           ";SOURCE=" + source_state)
     if not (name_ok and host_ok and branch_ok and source_state in ("NULL", "ABSENT")):
         raise Denied("DIRECT_UPLOAD_TARGET_IDENTITY")
+    if target in WEB01_SITES:
+        project_identity(p)
     return p
+
+
+def project_identity(project):
+    value = project.get("id")
+    if not isinstance(value,str) or not re.fullmatch(r"[a-zA-Z0-9-]{8,80}",value):
+        raise Denied("PROVIDER_PROJECT_ID")
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def deployment_inventory(target, account, token, expected_id=None, allow_empty=False, opener=None, reject_marker=None):
@@ -154,10 +169,13 @@ def deployment_inventory(target, account, token, expected_id=None, allow_empty=F
 
 
 def project_read(target, account, token, opener=None):
-    _read_project(target, account, token, opener)
+    project = _read_project(target, account, token, opener)
     slug = TARGETS[target]
-    return {"target": target, "project": slug, "native_host": slug + ".pages.dev",
-            "provider_read": "PASS", "provider_write": "NOT_TESTED"}
+    result = {"target": target, "project": slug, "native_host": slug + ".pages.dev",
+              "provider_read": "PASS", "provider_write": "NOT_TESTED"}
+    if target in WEB01_SITES:
+        result["project_sha256"] = project_identity(project)
+    return result
 
 
 def main():

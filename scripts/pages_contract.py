@@ -81,6 +81,20 @@ def parse_request(body):
     return result
 
 
+def parse_web01_fixed_request(body):
+    """New site namespace is accepted only by the fixed-control router."""
+    m = re.fullmatch(r"(VF-S03-PAGES-V1 TARGET=)(W01_APP|W01_DEV)( .+) PROJECT_SHA256=([a-f0-9]{64})(?: FROM_DEPLOYMENT=([a-zA-Z0-9-]{8,80}) FROM_SOURCE=([a-f0-9]{40}) TO_DEPLOYMENT=([a-zA-Z0-9-]{8,80}))?", body)
+    require(m is not None, "WEB01_FIXED_REQUEST")
+    q = parse_request(m[1] + "W01" + m[3])
+    q.update(web01_site_binding(m[2], q["version"]))
+    q["project_sha256"] = m[4]
+    require((q["action"] == "rollback") == (m[5] is not None), "WEB01_ROLLBACK_BASELINE")
+    if q["action"] == "rollback":
+        require(m[6] != q["source"] and m[5] != m[7], "WEB01_ROLLBACK_DISTINCT")
+        q.update(from_deployment=m[5], from_source=m[6], to_deployment=m[7])
+    return q
+
+
 def validate_event(event, context, live_comment, now, designated_pr, parser=parse_request):
     """Pure admission fixture; caller must independently obtain authoritative live data.
     A successful fixture is NOT deployment authority or proof of platform protection.

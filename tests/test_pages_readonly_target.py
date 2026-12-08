@@ -58,6 +58,21 @@ class PagesReadonlyTargetTest(unittest.TestCase):
                                  self.account + "/pages/projects/" + slug)
                 self.assertNotIn(self.token, json.dumps(result))
 
+    def test_web01_project_identity_and_target(self):
+        import hashlib
+        for target,slug in (("W01_APP","vf-app"),("W01_DEV","vf-dev")):
+            payload=self.payload(slug)
+            payload["result"]["id"]="synthetic-project-123"
+            result=project_read(target,self.account,self.token,Transport(payload))
+            self.assertEqual(result["project"],slug)
+            self.assertEqual(result["project_sha256"],hashlib.sha256(b"synthetic-project-123").hexdigest())
+            with self.assertRaises(Denied):
+                project_read(target,self.account,self.token,Transport(self.payload(slug)))
+            other=self.payload("vf-ui")
+            other["result"]["id"]="synthetic-project-123"
+            with self.assertRaises(Denied):
+                project_read(target,self.account,self.token,Transport(other))
+
     def test_wrong_project_or_git_integration_denied(self):
         for key, value in (("name", "other"), ("subdomain", "other.pages.dev"),
                            ("production_branch", "develop"), ("source", {"type": "github"})):

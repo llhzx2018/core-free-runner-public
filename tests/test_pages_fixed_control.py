@@ -27,6 +27,23 @@ class FixedControlTest(unittest.TestCase):
             with self.assertRaises(ValueError):fresh(c,NOW)
         for tail in (" "," REF=main"," EXTRA=x"):
             with self.assertRaises(ValueError):parse(comment()["body"]+tail)
+    def test_new_fixed_ingress(self):
+        for target in ("W01_APP", "W01_DEV"):
+            body = (f"{PREFIX} TARGET={target} ACTION=deploy VERSION=0.1.0 SOURCE={SHA} TREE={SHA}"
+                    " RELEASE=123 ASSET=456 BYTES=789 SHA256="+"b"*64+
+                    f" PR=27 GOV={SHA} OWNING={SHA} CONTROL={SHA} PROJECT_SHA256="+"c"*64+" PROBE=12")
+            mode,q = parse(body)
+            self.assertEqual(mode,"deploy")
+            self.assertEqual(q["target"], target)
+            self.assertEqual(selected_tag(q), TAG)
+            with self.assertRaises(ValueError): selected_tag({**q,"control":LEGACY_SOURCE})
+            with self.assertRaises(ValueError): parse(body.replace("ACTION=deploy","ACTION=rollback"))
+            rollback=body.replace("ACTION=deploy","ACTION=rollback").replace(" PROBE=12"," FROM_DEPLOYMENT=fixture-123 FROM_SOURCE="+"d"*40+" TO_DEPLOYMENT=fixture-456 PROBE=12")
+            self.assertEqual(parse(rollback)[1]["to_deployment"],"fixture-456")
+            with self.assertRaises(ValueError): parse(rollback.replace("FROM_SOURCE="+"d"*40,"FROM_SOURCE="+SHA))
+            self.assertEqual(parse(f"{PREFIX} PROBE TARGET={target} GOV={SHA} OWNING={SHA} CONTROL={SHA}")[1]["target"],target)
+            with self.assertRaises(ValueError): parse(f"{PREFIX} SYNC TARGET={target} GOV={SHA} OWNING={SHA} CONTROL={SHA}")
+
     def test_tag_rules(self):
         stable_ruleset(rule())
         for patch in ({"enforcement":"disabled"},{"bypass_actors":[{"actor_id":1}]},

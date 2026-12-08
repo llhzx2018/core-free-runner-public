@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from scripts import pages_runtime as runtime
-from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, owner, require, parse_request
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, WEB01_SITES, owner, require, parse_request, parse_web01_fixed_request, web01_site_binding
 
 TAG = "vf-pages-control-v3"
 REF = "refs/tags/" + TAG
@@ -34,13 +34,18 @@ def parse(body):
     if body.startswith(PREFIX + " TARGET="):
         match = re.fullmatch(r"(.+) PROBE=([1-9][0-9]{0,19})", body)
         require(match is not None, "FIXED_PROBE_RUN_REQUIRED")
-        q = parse_request("VF-S03-PAGES-V1" + match[1][len(PREFIX):])
+        body = "VF-S03-PAGES-V1" + match[1][len(PREFIX):]
+        q = (parse_web01_fixed_request(body) if body.startswith(tuple("VF-S03-PAGES-V1 TARGET=" + t + " " for t in WEB01_SITES)) else parse_request(body))
         q["probe_run"] = int(match[2])
         return "deploy", q
-    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
+    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01|W01_APP|W01_DEV) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
     require(m is not None, "FIXED_REQUEST")
     q = dict(zip(("target", "gov", "owning", "control"), m.groups()[1:]))
-    q.update(zip(("repository", "repository_id", "pages_project"), TARGETS[q["target"]]))
+    if q["target"] in WEB01_SITES:
+        b = web01_site_binding(q["target"], "0.0.0")
+        q.update({k:b[k] for k in ("site_id","repository","repository_id","pages_project")})
+    else:
+        q.update(zip(("repository", "repository_id", "pages_project"), TARGETS[q["target"]]))
     require(m[1] != "SYNC" or q["target"] == "W01", "HOURLY_TARGET")
     return m[1].lower(), q
 
@@ -59,11 +64,12 @@ def fresh(comment, now):
 def selected_tag(q):
     # Explicit exact control identity selects a single allowlisted version.
     # Never try the other tag after a failed permission or identity check.
-    require(q.get("target") in TARGETS and isinstance(q.get("control"), str)
+    require((q.get("target") in TARGETS or q.get("target") in WEB01_SITES) and isinstance(q.get("control"), str)
             and re.fullmatch(HEX, q["control"]), "FIXED_CONTROL_SELECTION")
     if q["control"] == LEGACY_SOURCE:
+        require(q["target"] in TARGETS, "LEGACY_CONTROL_TARGET")
         return LEGACY_TAG
-    require(q["target"] == "W01", "FIXED_CONTROL_TARGET")
+    require(q["target"] == "W01" or q["target"] in WEB01_SITES, "FIXED_CONTROL_TARGET")
     return TAG
 
 
@@ -262,7 +268,7 @@ def no_active_writer():
             require(type(rows.get("total_count")) is int and rows["total_count"]==len(rows.get("workflow_runs",[]))<=100,"WRITER_INVENTORY")
             for row in rows["workflow_runs"]:
                 if workflow==WORKFLOW:
-                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01) comment-|sync W01 (?:comment-|schedule-))[1-9][0-9]*",row.get("display_title","")):
+                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01|W01_APP|W01_DEV) comment-|sync W01 (?:comment-|schedule-))[1-9][0-9]*",row.get("display_title","")):
                         raise ValueError("PRODUCTION_WRITER_BUSY")
                 elif row.get("event")=="issue_comment":
                     title=re.fullmatch(r"VF-S03-PAGES-V1 comment-([1-9][0-9]*)",row.get("display_title",""))
@@ -348,6 +354,11 @@ def require_probe(q):
     matched=[x for x in jobs.get("jobs",[]) if x.get("name")=="Fixed control provider GET-only" and x.get("conclusion")=="success"]
     require(len(matched)==1 and all(any(s.get("name")==n and s.get("conclusion")=="success" for s in matched[0].get("steps",[]))
                                 for n in ("Recheck live fixed Owner request","Only GET fixed Pages project")),"FIXED_CONTROL_PROVIDER_GET_REQUIRED")
+    if q["target"] in WEB01_SITES:
+        _, mode, prior = live_comment(int(m[1]))
+        require(mode == "probe" and all(prior.get(k) == q[k] for k in
+                    ("target", "gov", "owning", "control", "pages_project")),
+                "WEB01_PROBE_AUTHORITY")
     print("FIXED_CONTROL_PROVIDER_GET=PASS;RUN="+str(id))
 
 def intake():
@@ -378,6 +389,14 @@ def private_authority():
     for path in ("docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"):
         require(marker in runtime.text_file(q["repository"],path,q["owning"]).splitlines(),"FIXED_OWNING_ADOPTION_REQUIRED")
     require(runtime.current(runtime.GOV)==q["gov"] and runtime.current(q["repository"])==q["owning"],"FIXED_AUTHORITY_ADVANCED")
+    if q["target"] in WEB01_SITES:
+        marker = "S03_WEB01_SITE_ADOPTED=" + q["site_id"] + ":" + q["pages_project"]
+        documents = [runtime.text_file(runtime.GOV, policy, q["gov"])] + [
+            runtime.text_file(q["repository"], path, q["owning"])
+            for path in ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md")]
+        require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
+        if q["fixed_kind"] == "deploy":
+            require(False, "WEB01_DEPLOY_CHAIN_NOT_YET_ADOPTED")
     if q["fixed_kind"]=="deploy":
         runtime.recheck_authority()
     print("FIXED_LIVE_AUTHORITY=PASS")
