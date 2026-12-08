@@ -176,9 +176,6 @@ def verify_original_and_stage(raw):
                     provenance["pages_project"] == "vf-" + site and
                     provenance["release_id"] is None and provenance["asset_id"] is None,
                     "PROVENANCE")
-            with zipfile.ZipFile(folder / "_memory_does_not_exist.zip", "w") as _unused:
-                pass
-            (folder / "_memory_does_not_exist.zip").unlink()
             from io import BytesIO
             with zipfile.ZipFile(BytesIO(origin)) as zipped:
                 names = zipped.namelist()
