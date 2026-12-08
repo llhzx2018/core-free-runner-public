@@ -1,4 +1,4 @@
-name: WEB01 App 0.6.1 live custom host and exact fixed receipt diagnosis
+name: WEB01 App 0.6.1 exact live native proof and custom-domain byte classification
 on:
   pull_request:
     types: [opened, synchronize]
@@ -39,6 +39,7 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/web01-app061-live-handoff
       - name: Bind actual 17-file deployed handoff and exact approved verifier
+        id: bound
         run: |
           set -euo pipefail
           test "$(git -C .private-web01 rev-parse HEAD)" = e8e843ded1d9e0a57ddbc20bc6c76bdbd3df2369
@@ -67,40 +68,65 @@ jobs:
         with:
           node-version: '22.16.0'
       - name: Existing pinned browser dependencies without provider credentials
+        id: deps
         working-directory: .private-web01
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --no-audit --no-fund >/dev/null
           npx --no-install playwright install --with-deps chromium >/dev/null
-      - name: Exact custom-domain public bytes headers and three-width actual operations
+      - name: Classify every actual custom-domain byte and header without changing provider
+        id: custom
         working-directory: .private-web01
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
-          import hashlib,os
-          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          import hashlib,os,json
+          from urllib.request import Request,build_opener,HTTPRedirectHandler
+          from urllib.error import HTTPError,URLError
           from pathlib import Path
+          from urllib.parse import quote
           class NoRedirect(HTTPRedirectHandler):
               def redirect_request(self,*args,**kwargs): return None
           site=Path(os.environ["RUNNER_TEMP"])/"web01-app061-live-handoff/site"
           opener=build_opener(NoRedirect())
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          def read(url,expected,root=False):
+              try:
+                  with opener.open(Request(url,headers={"Cache-Control":"no-cache","Accept-Encoding":"identity","User-Agent":"VF-WEB01-Live-Verification/1"}),timeout=25) as res:
+                      b=res.read(max(len(expected)+1,20_000_000))
+                      return {"status":res.status,"url_exact":res.geturl()==url,"exact":b==expected,
+                              "bytes":len(b),"sha256":sha(b),"cache":res.headers.get("CF-Cache-Status","ABSENT")[:30],
+                              "age":res.headers.get("Age","ABSENT")[:15],"encoding":res.headers.get("Content-Encoding","ABSENT")[:30],
+                              "security":not root or (res.headers.get("X-Content-Type-Options","").lower()=="nosniff" and "noindex" in res.headers.get("X-Robots-Tag","").lower() and "default-src 'self'" in res.headers.get("Content-Security-Policy",""))}
+              except HTTPError as e:
+                  return {"status":e.code,"exact":False,"url_exact":False,"security":False}
+              except URLError:
+                  return {"status":"NETWORK_ERROR","exact":False,"url_exact":False,"security":False}
+          mismatch=[]
           count=0
           for p in sorted(site.iterdir()):
               if p.name=="_headers": continue
               expected=p.read_bytes()
-              url="https://app.lanlihong.com/"+("" if p.name=="index.html" else p.name)
-              with opener.open(Request(url,headers={"Cache-Control":"no-cache","User-Agent":"VF-WEB01-Live-Verification/1"}),timeout=25) as res:
-                  assert res.status==200 and res.geturl()==url and res.read(len(expected)+1)==expected
-                  if p.name=="index.html":
-                      assert res.headers.get("X-Content-Type-Options","").lower()=="nosniff"
-                      assert "noindex" in res.headers.get("X-Robots-Tag","").lower()
-                      assert "default-src 'self'" in res.headers.get("Content-Security-Policy","")
+              url="https://app.lanlihong.com/"+("" if p.name=="index.html" else quote(p.name,safe=""))
+              result=read(url,expected,p.name=="index.html")
+              ok=result["status"]==200 and result["url_exact"] and result["exact"] and result["security"]
               count+=1
+              if not ok:
+                  # Diagnostic comparison only, never count a cache-busting URL as the normal URL proof.
+                  diagnostic=read(url+"?vf_verify=b75b891d-40b5-483d-b353-46c94db04341",expected,p.name=="index.html")
+                  mismatch.append(p.name)
+                  print("APP061_CUSTOM_MISMATCH="+json.dumps({"file":p.name,"expected_sha256":sha(expected),"expected_bytes":len(expected),"ordinary":result,"query_diagnostic":diagnostic},sort_keys=True,separators=(",",":")))
+              else:
+                  print("APP061_CUSTOM_FILE=PASS;FILE="+p.name+";BYTES="+str(len(expected)))
           assert count==16
+          if mismatch:
+              print("APP061_CUSTOM_DOMAIN_NOT_EXACT;MISMATCH_COUNT="+str(len(mismatch)))
+              raise SystemExit(1)
           print("APP061_CUSTOM_HTTPS_EXACT_BYTES_AND_HEADERS=PASS;FILES=16")
           PY
           node tests/multisite.browser.mjs app "$RUNNER_TEMP/web01-app061-live-handoff/site" --online https://app.lanlihong.com
       - name: Only if fixed native browser receipt mismatched, independently confirm actual native behavior
+        if: ${{ !cancelled() && steps.bound.outcome == 'success' && steps.deps.outcome == 'success' }}
         working-directory: .private-web01
         env:
           GH_TOKEN: ${{ github.token }}
