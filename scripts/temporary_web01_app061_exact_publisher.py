@@ -58,25 +58,57 @@ def before():
     original()
     req(api(BASE+"/git/ref/tags/"+TAG,missing=True) is None,"TAG_ALREADY_EXISTS")
     req(api(BASE+"/releases/tags/"+TAG,missing=True) is None,"RELEASE_ALREADY_EXISTS")
+    TMP.mkdir(mode=0o700,parents=True,exist_ok=True)
+    marker=TMP/"admitted.json"
+    marker.write_text(json.dumps({"source":SOURCE,"tree":TREE,"hold":HOLD,"hold_tree":HOLD_TREE,"run":os.environ["GITHUB_RUN_ID"],"pr":34,"originals":NAMES},sort_keys=True))
+    marker.chmod(0o600)
     print("APP061_EXACT_ORIGINAL_AND_PREWRITE=PASS")
 def issue():
-    before()
-    tag=api(BASE+"/git/refs","POST",{"ref":"refs/tags/"+TAG,"sha":SOURCE})
-    req(tag["object"]["sha"]==SOURCE and tag["object"]["type"]=="commit","TAG_CREATE")
-    print("APP061_TAG_CREATED="+SOURCE)
+    # PR metadata was checked with the dedicated read-only credential in the immediately preceding step.
+    # The existing Publisher token has no Pull requests read permission. Never repeat that denied GET.
+    original()
+    marker=TMP/"admitted.json"
+    expected={"source":SOURCE,"tree":TREE,"hold":HOLD,"hold_tree":HOLD_TREE,"run":os.environ["GITHUB_RUN_ID"],"pr":34,"originals":{k:list(v) for k,v in NAMES.items()}}
+    req(marker.is_file() and not marker.is_symlink() and json.loads(marker.read_text())==expected,"READ_ONLY_PR_ADMISSION_REQUIRED")
+    repo=api(BASE)
+    verified_repository("W01_APP",repo)
+    req(repo["private"] is True and repo.get("permissions",{}).get("push") is True,"PUBLISHER_SCOPE")
+    req(api(BASE+"/git/ref/tags/"+TAG,missing=True) is None,"TAG_ALREADY_EXISTS")
+    req(api(BASE+"/releases/tags/"+TAG,missing=True) is None,"RELEASE_ALREADY_EXISTS")
+    print("APP061_PUBLISHER_ADMITTED_NO_PR_READ=PASS")
+    # Set exact target while the tag does not yet exist; do not allow the default branch fallback.
+    print("APP061_PUBLISHER_STEP=CREATE_EXACT_DRAFT")
     rel=api(BASE+"/releases","POST",{"tag_name":TAG,"target_commitish":SOURCE,"name":"VF App v0.6.1","body":"Owner-approved Private static original; Source "+SOURCE+" Tree "+TREE+". No production or hourly authorization.","draft":True,"prerelease":False,"make_latest":"false"})
     req(rel["tag_name"]==TAG and rel["target_commitish"]==SOURCE and rel["draft"] is True,"DRAFT_IDENTITY")
     print("APP061_DRAFT_ID="+str(rel["id"]))
+    print("APP061_PUBLISHER_STEP=EXACT_LIGHTWEIGHT_TAG")
+    tag=api(BASE+"/git/ref/tags/"+TAG,missing=True)
+    if tag is None:
+        tag=api(BASE+"/git/refs","POST",{"ref":"refs/tags/"+TAG,"sha":SOURCE})
+    req(tag["ref"]=="refs/tags/"+TAG and tag["object"]["sha"]==SOURCE and tag["object"]["type"]=="commit","TAG_CREATE")
+    print("APP061_TAG_CREATED="+SOURCE)
     # Upload by exact release ID, never clobber or address another release.
     for n in sorted(NAMES):
         p=ORIG/n
-        a=cmd(["gh","api","https://uploads.github.com/repos/"+REPO+"/releases/"+str(rel["id"])+"/assets?name="+n,"-X","POST","-H","Content-Type: application/octet-stream","--input",str(p)])
-        obj=json.loads(a)
+        print("APP061_PUBLISHER_STEP=UPLOAD_"+n)
+        from urllib.request import Request,build_opener,HTTPRedirectHandler
+        from urllib.error import HTTPError
+        from urllib.parse import quote
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs): return None
+        url="https://uploads.github.com/repos/"+REPO+"/releases/"+str(rel["id"])+"/assets?name="+quote(n,safe="")
+        req_upload=Request(url,data=p.read_bytes(),method="POST",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","Content-Type":"application/octet-stream","X-GitHub-Api-Version":"2022-11-28"})
+        try:
+            with build_opener(NoRedirect()).open(req_upload,timeout=120) as response:
+                obj=json.load(response)
+        except HTTPError as error:
+            raise ValueError("UPLOAD_HTTP_"+str(error.code)) from None
         req(obj["name"]==n and obj["state"]=="uploaded" and obj["size"]==NAMES[n][0] and obj["digest"]=="sha256:"+NAMES[n][1],"UPLOAD_RECEIPT")
         print("APP061_UPLOADED="+n+";ID="+str(obj["id"]))
     draft=api(BASE+"/releases/"+str(rel["id"]))
     req(draft["draft"] is True and draft["target_commitish"]==SOURCE and {a["name"] for a in draft["assets"]}==set(NAMES) and len(draft["assets"])==4,"DRAFT_ASSETS")
-    final=api(BASE+"/releases/"+str(rel["id"]),"PATCH",{"draft":False,"make_latest":"false"})
+    print("APP061_PUBLISHER_STEP=PUBLISH_EXACT_DRAFT")
+    final=api(BASE+"/releases/"+str(rel["id"]),"PATCH",{"draft":False,"make_latest":"false","target_commitish":SOURCE})
     req(final["draft"] is False and final["target_commitish"]==SOURCE,"PUBLISHED_IDENTITY")
     print("APP061_RELEASE_CREATED="+str(final["id"]))
 def readback():
