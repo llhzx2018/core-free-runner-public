@@ -12,7 +12,7 @@ import re
 import stat
 import zipfile
 
-from scripts.pages_contract import TARGETS, require, verified_repository
+from scripts.pages_contract import TARGETS, WEB01_SITES, require, verified_repository, web01_site_binding
 
 D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
 D01_ROOT = {"index.html", "release.json", "robots.txt"}
@@ -38,15 +38,29 @@ def verify_release_metadata(q, repo, tag, commit, release):
     """Independent byte-proof metadata only, not complete production admission."""
     version, source = q["version"], q["source"]
     verified_repository(q["target"], repo)
+    if q["target"] in WEB01_SITES:
+        binding = web01_site_binding(q["target"], version)
+        require(all(q.get(k) == binding[k] for k in
+                    ("site_id", "repository", "repository_id", "pages_project")),
+                "WEB01_SITE_BINDING")
+        require(re.fullmatch(r"[a-f0-9]{40}", source)
+                and re.fullmatch(r"[a-f0-9]{40}", q["tree"])
+                and re.fullmatch(r"[a-f0-9]{64}", q["sha256"])
+                and all(re.fullmatch(r"[1-9][0-9]{0,14}", q[k])
+                        for k in ("release", "asset", "bytes", "pr"))
+                and int(q["bytes"]) < 50_000_000, "WEB01_RELEASE_INPUT")
+        tag_name, name = binding["tag"], binding["asset_name"]
+    else:
+        tag_name = "v" + version
+        name = ("vf-ui-site-v" if q["target"] == "D01" else "vf-app-site-v") + version + ".zip"
     # Lightweight tags only in this initial adapter; annotated tags fail closed.
-    require(tag.get("ref") == "refs/tags/v" + version and tag.get("object", {}).get("type") == "commit"
+    require(tag.get("ref") == "refs/tags/" + tag_name and tag.get("object", {}).get("type") == "commit"
             and tag["object"].get("sha") == source, "FORMAL_TAG_SOURCE")
     require(commit.get("sha") == source and commit.get("tree", {}).get("sha") == q["tree"],
             "FORMAL_SOURCE_TREE")
-    require(release.get("id") == int(q["release"]) and release.get("tag_name") == "v" + version
+    require(release.get("id") == int(q["release"]) and release.get("tag_name") == tag_name
             and release.get("target_commitish") == source and release.get("draft") is False
             and release.get("prerelease") is False, "FORMAL_RELEASE")
-    name = ("vf-ui-site-v" if q["target"] == "D01" else "vf-app-site-v") + version + ".zip"
     matches = [a for a in release.get("assets", []) if a.get("name") == name]
     require(len(matches) == 1, "UNIQUE_SITE_ASSET")
     asset = matches[0]
@@ -58,7 +72,8 @@ def verify_release_metadata(q, repo, tag, commit, release):
 
 def verify_release(q, repo, tag, commit, release, pr):
     name = verify_release_metadata(q, repo, tag, commit, release)
-    _, expected_id, _ = TARGETS[q["target"]]
+    expected_id = (TARGETS["W01"][1] if q["target"] in WEB01_SITES
+                   else TARGETS[q["target"]][1])
     source = q["source"]
     require(pr.get("number") == int(q["pr"]) and pr.get("merged") is True
             and pr.get("merge_commit_sha") == source and pr.get("base", {}).get("ref") == "main"
@@ -70,11 +85,51 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def web01_receipt(q):
+    """Exact WEB01 owning vf.web.formal-release/1 shape."""
+    b = web01_site_binding(q["target"], q["version"])
+    return {"schema":"vf.web.formal-release/1","site_id":b["site_id"],
+            "repository_id":b["repository_id"],"source":q["source"],"tree":q["tree"],
+            "version":q["version"],"tag":b["tag"],"release_id":int(q["release"]),
+            "asset_id":int(q["asset"]),"asset_name":b["asset_name"],
+            "asset_bytes":int(q["bytes"]),"asset_sha256":q["sha256"]}
+
+
+def web01_inventory(q, files):
+    require(0 < len(files) <= 5000 and {"index.html","robots.txt","_headers"} <= files.keys(),
+            "WEB01_REQUIRED_STATIC")
+    require(b"noindex" in files["index.html"].lower() and b"disallow: /" in files["robots.txt"].lower()
+            and all(s in files["_headers"].lower() for s in (b"content-security-policy",b"x-content-type-options",b"noindex")),
+            "WEB01_PUBLIC_SECURITY")
+    if q["target"] == "W01_APP":
+        require(files.keys() == W01_V5, "WEB01_APP_INVENTORY")
+    else:
+        require("release.json" in files and "catalog.json" not in files
+                and any(n.startswith("assets/") and n.endswith(".js") for n in files)
+                and any(n.startswith("assets/") and n.endswith(".css") for n in files), "WEB01_DEV_INVENTORY")
+        identity = json.loads(files["release.json"])
+        require(identity.get("site_id") == "dev" and identity.get("version") == q["version"]
+                and identity.get("status") == "formal-eligible", "WEB01_DEV_FORMAL_IDENTITY")
+
+
+def verify_web01_build_manifest(q, files, receipt, manifest):
+    require(receipt == web01_receipt(q), "WEB01_FORMAL_RECEIPT")
+    expected = {"schema":"vf.web.candidate-public/1","site_id":q["site_id"],
+                "version":q["version"],"status":"candidate","file_count":len(files),
+                "bytes":int(q["bytes"]),"sha256":q["sha256"],
+                "files":{n:{"bytes":len(data),"sha256":digest(data)} for n,data in sorted(files.items())}}
+    require(manifest == expected, "WEB01_ORIGINAL_BUILD_MANIFEST")
+
+
 def allowed_path(target, name):
     if target == "D01":
         return name in D01_ROOT or D01_ASSET.fullmatch(name) is not None
-    if target == "W01":
+    if target in ("W01","W01_APP"):
         return name in W01_V5
+    if target == "W01_DEV":
+        if name in {"index.html","robots.txt","_headers","release.json"}:
+            return True
+        return re.fullmatch(r"assets/(?:[A-Za-z0-9_-]+/){0,2}[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:js|css|svg|png|jpe?g|webp|gif|ico|woff2?|txt|json)", name) is not None and not re.search(r"registry|secret|credential|private|(?:^|/)\.", name, re.I)
     return False
 
 
@@ -114,6 +169,8 @@ def checked_site(q, archive):
         }.items()) and b"Disallow: /" in files["robots.txt"]
             and b"noindex" in files["index.html"] and b"nofollow" in files["index.html"],
             "D01_SITE_IDENTITY")
+    elif q["target"] in WEB01_SITES:
+        web01_inventory(q, files)
     else:
         require(files.keys() == w01_inventory(q), "W01_ISSUED_INVENTORY")
     return files
@@ -123,7 +180,11 @@ def handoff_manifest(q, files):
     require(files and all(allowed_path(q["target"], name) for name in files), "HANDOFF_PATH")
     if q["target"] == "W01":
         require(files.keys() == w01_inventory(q), "W01_HANDOFF_INVENTORY")
-    return {"target": q["target"], "source": q["source"], "tree": q["tree"],
+    extra = {}
+    if q["target"] in WEB01_SITES:
+        web01_inventory(q, files)
+        extra = {k:q[k] for k in ("site_id","pages_project","version","release")}
+    return {**extra, "target": q["target"], "source": q["source"], "tree": q["tree"],
             "asset": q["asset"], "site_sha256": q["sha256"],
             "files": {name: {"bytes": len(data), "sha256": digest(data)}
                       for name, data in sorted(files.items())}}
@@ -140,7 +201,9 @@ def verify_handoff(q, root, manifest, expected_digest):
         name = path.relative_to(root).as_posix()
         require(not path.is_symlink(), "HANDOFF_SYMLINK")
         if path.is_dir():
-            require(q["target"] == "D01" and name == "assets", "HANDOFF_DIRECTORY")
+            require((q["target"] == "D01" and name == "assets") or
+                    (q["target"] == "W01_DEV" and re.fullmatch(r"assets(?:/[A-Za-z0-9_-]+){0,2}", name)),
+                    "HANDOFF_DIRECTORY")
             continue
         require(path.is_file() and allowed_path(q["target"], name), "HANDOFF_PATH")
         size = path.stat().st_size

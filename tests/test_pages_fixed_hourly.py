@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime,timezone,timedelta
-from scripts.pages_fixed_control import parse,schedule_age,PREFIX
+from scripts.pages_fixed_control import parse,schedule_age,scheduled_control,LEGACY_SOURCE,PREFIX
 from scripts.pages_fixed_hourly import marker,approved_projection
 from scripts.pages_release_admission import w01_inventory
 class HourlyTest(unittest.TestCase):
@@ -22,3 +22,15 @@ class HourlyTest(unittest.TestCase):
             with self.assertRaises(ValueError):approved_projection(current,policy,["a"*40])
         q={"source":"a"*40,"tree":"b"*40,"release":"1","asset":"2","sha256":"c"*64}
         self.assertEqual(marker(q),"S03_W01_DEPLOYED_TEMPLATE="+":".join(q.values()))
+
+    def test_independent_app_schedule_and_no_double_writer(self):
+        sha="a"*40
+        legacy="S03_W01_HOURLY_ROUTER_ACTIVE=YES"
+        current="S03_WEB01_APP_HOURLY_CONTROL="+sha
+        self.assertEqual(scheduled_control(""),(None,None))
+        self.assertEqual(scheduled_control(legacy),("W01",LEGACY_SOURCE))
+        self.assertEqual(scheduled_control(current),("W01_APP",sha))
+        for bad in (legacy+"\n"+current,current+"\n"+current,"S03_WEB01_APP_HOURLY_CONTROL="+LEGACY_SOURCE):
+            with self.assertRaises(ValueError):scheduled_control(bad)
+        self.assertEqual(parse(f"{PREFIX} SYNC TARGET=W01_APP GOV={sha} OWNING={sha} CONTROL={sha}")[0],"sync")
+        with self.assertRaises(ValueError):parse(f"{PREFIX} SYNC TARGET=W01_DEV GOV={sha} OWNING={sha} CONTROL={sha}")

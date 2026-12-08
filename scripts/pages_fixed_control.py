@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from scripts import pages_runtime as runtime
-from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, owner, require, parse_request
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, WEB01_SITES, owner, require, parse_request, parse_web01_fixed_request, web01_site_binding
 
 TAG = "vf-pages-control-v3"
 REF = "refs/tags/" + TAG
@@ -34,14 +34,19 @@ def parse(body):
     if body.startswith(PREFIX + " TARGET="):
         match = re.fullmatch(r"(.+) PROBE=([1-9][0-9]{0,19})", body)
         require(match is not None, "FIXED_PROBE_RUN_REQUIRED")
-        q = parse_request("VF-S03-PAGES-V1" + match[1][len(PREFIX):])
+        body = "VF-S03-PAGES-V1" + match[1][len(PREFIX):]
+        q = (parse_web01_fixed_request(body) if body.startswith(tuple("VF-S03-PAGES-V1 TARGET=" + t + " " for t in WEB01_SITES)) else parse_request(body))
         q["probe_run"] = int(match[2])
         return "deploy", q
-    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
+    m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01|W01_APP|W01_DEV) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
     require(m is not None, "FIXED_REQUEST")
     q = dict(zip(("target", "gov", "owning", "control"), m.groups()[1:]))
-    q.update(zip(("repository", "repository_id", "pages_project"), TARGETS[q["target"]]))
-    require(m[1] != "SYNC" or q["target"] == "W01", "HOURLY_TARGET")
+    if q["target"] in WEB01_SITES:
+        b = web01_site_binding(q["target"], "0.0.0")
+        q.update({k:b[k] for k in ("site_id","repository","repository_id","pages_project")})
+    else:
+        q.update(zip(("repository", "repository_id", "pages_project"), TARGETS[q["target"]]))
+    require(m[1] != "SYNC" or q["target"] in ("W01","W01_APP"), "HOURLY_TARGET")
     return m[1].lower(), q
 
 def fresh(comment, now):
@@ -59,11 +64,12 @@ def fresh(comment, now):
 def selected_tag(q):
     # Explicit exact control identity selects a single allowlisted version.
     # Never try the other tag after a failed permission or identity check.
-    require(q.get("target") in TARGETS and isinstance(q.get("control"), str)
+    require((q.get("target") in TARGETS or q.get("target") in WEB01_SITES) and isinstance(q.get("control"), str)
             and re.fullmatch(HEX, q["control"]), "FIXED_CONTROL_SELECTION")
     if q["control"] == LEGACY_SOURCE:
+        require(q["target"] in TARGETS, "LEGACY_CONTROL_TARGET")
         return LEGACY_TAG
-    require(q["target"] == "W01", "FIXED_CONTROL_TARGET")
+    require(q["target"] == "W01" or q["target"] in WEB01_SITES, "FIXED_CONTROL_TARGET")
     return TAG
 
 
@@ -166,11 +172,24 @@ def dispatch_native(args):
     require(p.returncode==0,"FIXED_DISPATCH_DENIED")
     print("FIXED_NATIVE_DISPATCH=ACCEPTED;PROVIDER_WRITE=NO")
 
+def scheduled_control(current):
+    lines = current.splitlines()
+    legacy = "S03_W01_HOURLY_ROUTER_ACTIVE=YES" in lines
+    candidates = [line for line in lines if line.startswith("S03_WEB01_APP_HOURLY_CONTROL=")]
+    require(len(candidates) <= 1 and not (legacy and candidates), "HOURLY_DOUBLE_WRITER")
+    if candidates:
+        sha = candidates[0].split("=",1)[1]
+        require(re.fullmatch(HEX,sha) is not None and sha != LEGACY_SOURCE,"HOURLY_CONTROL_IDENTITY")
+        return "W01_APP",sha
+    return ("W01",LEGACY_SOURCE) if legacy else (None,None)
+
+
 def schedule_route():
     e=context("schedule","refs/heads/main",OWNER)
     # No provider or private credential in the scheduler. Activation marker is
     # only a router hint; the immutable child rechecks private live authority.
-    if "S03_W01_HOURLY_ROUTER_ACTIVE=YES" not in (runtime.REPO_ROOT/"docs/authority/CURRENT.md").read_text().splitlines():
+    target, control = scheduled_control((runtime.REPO_ROOT/"docs/authority/CURRENT.md").read_text())
+    if target is None:
         print("W01_HOURLY_ROUTER=INACTIVE")
         return
     event=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text())
@@ -179,11 +198,10 @@ def schedule_route():
     row=runtime.gh(BASE+"/actions/runs/"+str(run))
     run_identity(row,run,"schedule","main",schedule_title(run),OWNER,OWNER_ID,e["GITHUB_SHA"])
     schedule_age(row,datetime.now(timezone.utc))
-    # Rename admission does not switch the existing hourly activation.
-    # Moving scheduled writes to v3 belongs to the separately reviewed sync cutover.
-    control_identity(LEGACY_SOURCE, LEGACY_TAG)
+    tag = selected_tag({"target":target,"control":control})
+    control_identity(control,tag)
     no_active_writer()
-    dispatch_native({"ref":LEGACY_TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":"W01"}})
+    dispatch_native({"ref":tag,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":target}})
 
 # Queue operations cannot access private or provider credentials.
 LEGACY_PROBE = ".github/workflows/pages-readonly-probe.yml"
@@ -262,7 +280,7 @@ def no_active_writer():
             require(type(rows.get("total_count")) is int and rows["total_count"]==len(rows.get("workflow_runs",[]))<=100,"WRITER_INVENTORY")
             for row in rows["workflow_runs"]:
                 if workflow==WORKFLOW:
-                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01) comment-|sync W01 (?:comment-|schedule-))[1-9][0-9]*",row.get("display_title","")):
+                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01|W01_APP|W01_DEV) comment-|sync (?:W01|W01_APP) (?:comment-|schedule-))[1-9][0-9]*",row.get("display_title","")):
                         raise ValueError("PRODUCTION_WRITER_BUSY")
                 elif row.get("event")=="issue_comment":
                     title=re.fullmatch(r"VF-S03-PAGES-V1 comment-([1-9][0-9]*)",row.get("display_title",""))
@@ -308,16 +326,23 @@ def child():
             "FIXED_DISPATCH_INPUT")
     id,router_id=int(inputs["comment_id"]),int(inputs["router_run"])
     if id==0:
-        require(inputs["kind"]=="sync" and inputs["target"]=="W01","HOURLY_INPUT")
-        q={"target":"W01","control":e["GITHUB_SHA"],"fixed_schedule":router_id}
-        q.update(zip(("repository","repository_id","pages_project"),TARGETS["W01"]))
+        require(inputs["kind"]=="sync" and inputs["target"] in ("W01","W01_APP"),"HOURLY_INPUT")
+        target=inputs["target"]
+        q={"target":target,"control":e["GITHUB_SHA"],"fixed_schedule":router_id}
+        if target=="W01_APP":
+            b=web01_site_binding(target,"0.0.0")
+            q.update({k:b[k] for k in ("site_id","repository","repository_id","pages_project")})
+        else:
+            q.update(zip(("repository","repository_id","pages_project"),TARGETS["W01"]))
         tree=control_identity(q["control"])
         require(runtime.command("FIXED_LOCAL_TREE",["git","rev-parse","HEAD^{tree}"]).decode().strip()==tree,"FIXED_LOCAL_TREE")
         router=runtime.gh(BASE+"/actions/runs/"+str(router_id))
         run_identity(router,router_id,"schedule","main",schedule_title(router_id),OWNER,OWNER_ID)
         runtime.require_ancestor(REPO,q["control"],router["head_sha"])
+        if target == "W01_APP":
+            require(scheduled_control(runtime.text_file(REPO,"docs/authority/CURRENT.md",router["head_sha"])) == (target,q["control"]), "HOURLY_ROUTER_AUTHORITY")
         stamp=schedule_age(router,datetime.now(timezone.utc))
-        run=int(e["GITHUB_RUN_ID"]); title=PREFIX+" sync W01 schedule-"+str(router_id)
+        run=int(e["GITHUB_RUN_ID"]); title=PREFIX+" sync "+target+" schedule-"+str(router_id)
         run_identity(runtime.gh(BASE+"/actions/runs/"+str(run)),run,"workflow_dispatch",TAG,title,BOT,BOT_ID,q["control"])
         unique(inventory("workflow_dispatch",stamp),run,title)
         return "sync",q,tree,id
@@ -348,6 +373,11 @@ def require_probe(q):
     matched=[x for x in jobs.get("jobs",[]) if x.get("name")=="Fixed control provider GET-only" and x.get("conclusion")=="success"]
     require(len(matched)==1 and all(any(s.get("name")==n and s.get("conclusion")=="success" for s in matched[0].get("steps",[]))
                                 for n in ("Recheck live fixed Owner request","Only GET fixed Pages project")),"FIXED_CONTROL_PROVIDER_GET_REQUIRED")
+    if q["target"] in WEB01_SITES:
+        _, mode, prior = live_comment(int(m[1]))
+        require(mode == "probe" and all(prior.get(k) == q[k] for k in
+                    ("target", "gov", "owning", "control", "pages_project")),
+                "WEB01_PROBE_AUTHORITY")
     print("FIXED_CONTROL_PROVIDER_GET=PASS;RUN="+str(id))
 
 def intake():
@@ -378,6 +408,8 @@ def private_authority():
     for path in ("docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"):
         require(marker in runtime.text_file(q["repository"],path,q["owning"]).splitlines(),"FIXED_OWNING_ADOPTION_REQUIRED")
     require(runtime.current(runtime.GOV)==q["gov"] and runtime.current(q["repository"])==q["owning"],"FIXED_AUTHORITY_ADVANCED")
+    if q["target"] in WEB01_SITES:
+        runtime.recheck_web01_adoption(q)
     if q["fixed_kind"]=="deploy":
         runtime.recheck_authority()
     print("FIXED_LIVE_AUTHORITY=PASS")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from types import MappingProxyType
 
 REPO = "llhzx2018/system-runner-public"
 REPO_ID = 1334918847
@@ -16,8 +17,33 @@ TARGETS = {
 # select an allowed canonical checkout/API name. Never use rename as 403 fallback.
 W01_NAMES = frozenset(("llhzx2018/site-products", "llhzx2018/site-web"))
 
+# New site identities are separate from legacy request targets. Merely adding
+# an entry here cannot enable any existing deployment or provider workflow.
+WEB01_SITES = MappingProxyType({
+    "W01_APP": ("app", "vf-app", "app-v", True),
+    "W01_DEV": ("dev", "vf-dev", "dev-v", False),
+})
+
+
+def web01_site_binding(target, version):
+    require(isinstance(target, str) and target in WEB01_SITES, "WEB01_SITE_TARGET")
+    require(isinstance(version, str) and re.fullmatch(
+        r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version),
+        "WEB01_FORMAL_VERSION")
+    site, project, prefix, hourly = WEB01_SITES[target]
+    tag = prefix + version
+    return {"target": target, "site_id": site, "repository": "llhzx2018/site-web",
+            "repository_id": TARGETS["W01"][1], "pages_project": project,
+            "tag": tag, "asset_name": "vf-" + site + "-site-" + tag + ".zip",
+            "hourly": hourly}
+
+
 def verified_repository(target, metadata):
-    expected, repository_id, _ = TARGETS[target]
+    if target in WEB01_SITES:
+        expected, repository_id = "llhzx2018/site-web", TARGETS["W01"][1]
+    else:
+        require(target in TARGETS, "OWNING_TARGET")
+        expected, repository_id, _ = TARGETS[target]
     names = W01_NAMES if target == "W01" else frozenset((expected,))
     require(isinstance(metadata, dict) and type(metadata.get("id")) is int
             and metadata["id"] == repository_id and metadata.get("full_name") in names
@@ -53,6 +79,20 @@ def parse_request(body):
     result = dict(zip(FIELDS, match.groups()))
     result.update(zip(("repository", "repository_id", "pages_project"), TARGETS[result["target"]]))
     return result
+
+
+def parse_web01_fixed_request(body):
+    """New site namespace is accepted only by the fixed-control router."""
+    m = re.fullmatch(r"(VF-S03-PAGES-V1 TARGET=)(W01_APP|W01_DEV)( .+) PROJECT_SHA256=([a-f0-9]{64})(?: FROM_DEPLOYMENT=([a-zA-Z0-9-]{8,80}) FROM_SOURCE=([a-f0-9]{40}) TO_DEPLOYMENT=([a-zA-Z0-9-]{8,80}))?", body)
+    require(m is not None, "WEB01_FIXED_REQUEST")
+    q = parse_request(m[1] + "W01" + m[3])
+    q.update(web01_site_binding(m[2], q["version"]))
+    q["project_sha256"] = m[4]
+    require((q["action"] == "rollback") == (m[5] is not None), "WEB01_ROLLBACK_BASELINE")
+    if q["action"] == "rollback":
+        require(m[6] != q["source"] and m[5] != m[7], "WEB01_ROLLBACK_DISTINCT")
+        q.update(from_deployment=m[5], from_source=m[6], to_deployment=m[7])
+    return q
 
 
 def validate_event(event, context, live_comment, now, designated_pr, parser=parse_request):

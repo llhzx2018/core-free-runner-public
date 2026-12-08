@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import zipfile
 
+from scripts.pages_contract import parse_request, parse_probe, web01_site_binding
 from scripts.pages_release_admission import (verify_release, checked_site,
     handoff_manifest, verify_handoff)
 
@@ -55,6 +56,115 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
             self.identity(repo={**self.repo,"full_name":"other/site-web"})
         with self.assertRaises(ValueError):
             self.identity(repo={**self.repo,"id":1})
+
+    def web01(self, target):
+        binding = web01_site_binding(target, self.q["version"])
+        self.q.update(binding)
+        self.repo.update(id=1482052934, full_name="llhzx2018/site-web")
+        self.pr["base"]["repo"]["id"] = 1482052934
+        self.tag["ref"] = "refs/tags/" + binding["tag"]
+        self.release["tag_name"] = binding["tag"]
+        self.release["assets"][0]["name"] = binding["asset_name"]
+        return binding
+
+    def test_web01_independent_formal_sites(self):
+        for target, site, project, hourly in (
+                ("W01_APP", "app", "vf-app", True),
+                ("W01_DEV", "dev", "vf-dev", False)):
+            with self.subTest(target=target):
+                b = self.web01(target)
+                self.assertEqual(b["site_id"], site)
+                self.assertEqual(b["pages_project"], project)
+                self.assertIs(b["hourly"], hourly)
+                self.assertEqual(self.identity(), "vf-" + site + "-site-" + site + "-v0.8.4.zip")
+                for patch in ({"site_id": "other"}, {"pages_project": "vf-ui"},
+                              {"repository_id": 1}, {"repository": "other/repo"},
+                              {"version": "0.8.4-dev.1"}, {"sha256": "bad"},
+                              {"bytes": "0"}):
+                    original = self.q.copy()
+                    self.q.update(patch)
+                    try:
+                        with self.assertRaises(ValueError):
+                            self.identity()
+                    finally:
+                        self.q = original
+                with self.assertRaises(ValueError):
+                    self.identity(pr={**self.pr, "merged": False})
+
+    def test_web01_cross_site_artifact_and_tag_rejected(self):
+        for target, other in (("W01_APP", "dev"), ("W01_DEV", "app")):
+            self.web01(target)
+            wrong = copy.deepcopy(self.release)
+            wrong["assets"][0]["name"] = "vf-" + other + "-site-" + other + "-v0.8.4.zip"
+            with self.assertRaises(ValueError):
+                self.identity(release=wrong)
+            wrong = copy.deepcopy(self.release)
+            wrong["tag_name"] = other + "-v0.8.4"
+            with self.assertRaises(ValueError):
+                self.identity(release=wrong)
+            with self.assertRaises(ValueError):
+                self.identity(tag={**self.tag, "ref": "refs/tags/" + other + "-v0.8.4"})
+            with self.assertRaises(ValueError):
+                self.identity(repo={**self.repo, "full_name": "llhzx2018/site-products"})
+
+    def test_web01_new_targets_not_activated_in_legacy_paths(self):
+        for target in ("W01_APP", "W01_DEV"):
+            self.web01(target)
+            body = ("VF-S03-PAGES-V1 TARGET=" + target + " ACTION=deploy VERSION=0.8.4"
+                    + " SOURCE=" + "a"*40 + " TREE=" + "b"*40
+                    + " RELEASE=123 ASSET=456 BYTES=789 SHA256=" + "c"*64
+                    + " PR=67 GOV=" + "a"*40 + " OWNING=" + "b"*40
+                    + " CONTROL=" + "c"*40)
+            with self.assertRaises(ValueError):
+                parse_request(body)
+            with self.assertRaises(ValueError):
+                parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=" + target + " CONTROL=" + "a"*40)
+            with tempfile.TemporaryDirectory() as tmp:
+                archive, q = self.archive(Path(tmp), {"index.html": b"fixture"})
+                with self.assertRaises(ValueError):
+                    checked_site(q, archive)
+
+    def test_web01_original_manifest_and_cross_site_handoff(self):
+        from scripts.pages_release_admission import W01_V5, web01_receipt, verify_web01_build_manifest, digest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.web01("W01_APP")
+            files={n:b"fixture" for n in W01_V5}
+            files["index.html"]=b"noindex"
+            files["robots.txt"]=b"Disallow: /"
+            files["_headers"]=b"content-security-policy x-content-type-options noindex"
+            archive,q=self.archive(root,files)
+            self.assertEqual(checked_site(q,archive),files)
+            receipt=web01_receipt(q)
+            manifest={"schema":"vf.web.candidate-public/1","site_id":"app","version":q["version"],
+                      "status":"candidate","file_count":len(files),"bytes":int(q["bytes"]),"sha256":q["sha256"],
+                      "files":{n:{"bytes":len(data),"sha256":digest(data)} for n,data in files.items()}}
+            verify_web01_build_manifest(q,files,receipt,manifest)
+            with self.assertRaises(ValueError): verify_web01_build_manifest(q,files,{**receipt,"site_id":"dev"},manifest)
+            with self.assertRaises(ValueError): verify_web01_build_manifest(q,files,receipt,{**manifest,"file_count":1})
+            stage=root/"static";stage.mkdir()
+            for n,data in files.items(): (stage/n).write_bytes(data)
+            handoff=handoff_manifest(q,files)
+            sha=digest(json.dumps(handoff,sort_keys=True,separators=(",",":")).encode())
+            self.assertEqual(verify_handoff(q,stage,handoff,sha),len(files))
+            with self.assertRaises(ValueError): verify_handoff({**q,"release":"999"},stage,handoff,sha)
+            with self.assertRaises(ValueError): checked_site({**q,"target":"W01_DEV"},archive)
+
+    def test_web01_dev_formal_identity_and_archive_isolation(self):
+        self.web01("W01_DEV")
+        files={"index.html":b"noindex","robots.txt":b"Disallow: /",
+               "_headers":b"content-security-policy x-content-type-options noindex",
+               "release.json":json.dumps({"site_id":"dev","version":"0.8.4","status":"formal-eligible"}).encode(),
+               "assets/app.js":b"fixture","assets/theme.css":b"fixture"}
+        with tempfile.TemporaryDirectory() as tmp:
+            archive,q=self.archive(Path(tmp),files)
+            self.assertEqual(checked_site(q,archive),files)
+        for patch in ({"release.json":b'{"site_id":"dev","version":"0.8.4-dev.1","status":"development-candidate"}'},
+                      {"assets/registry.json":b"fixture"},{"assets/app.js.map":b"fixture"},
+                      {"catalog.json":b"fixture"},{"assets/../bad.js":b"fixture"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                archive,q=self.archive(Path(tmp),{**files,**patch})
+                with self.assertRaises(ValueError): checked_site(q,archive)
 
     def test_duplicate_or_wrong_asset(self):
         for patch in ({"id": 1}, {"size": 1}, {"digest": "sha256:"+"d"*64}, {"state": "new"}):
