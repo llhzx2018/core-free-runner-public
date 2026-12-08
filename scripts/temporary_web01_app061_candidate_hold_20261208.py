@@ -16,8 +16,8 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 REPO = "llhzx2018/site-web"
-SOURCE = "57e8883fb1fd004f250608258f4eba5ee7786e99"
-SOURCE_TREE = "2e6ea90714da3e57e3d05f6d2d4caabff029a6c0"
+SOURCE = "9240c681c92c8b09f58ad7cfc29859c502dd2ead"
+SOURCE_TREE = "d629a80a26c72de0dd0873d454a750cd81733e75"
 TAG = "app-v0.6.1"
 REF = "refs/heads/web01-app-061-original-candidate-hold-20261208"
 BASE = "https://api.github.com/repos/" + REPO + "/"
