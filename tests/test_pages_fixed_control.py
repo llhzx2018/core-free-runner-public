@@ -8,7 +8,7 @@ SHA="a"*40
 NOW=datetime(2026,12,7,8,0,tzinfo=timezone.utc)
 def comment():
     stamp=(NOW-timedelta(seconds=1)).isoformat()
-    return {"id":123,"body":f"{PREFIX} ADMIT TARGET=D01 GOV={SHA} OWNING={SHA} CONTROL={SHA}",
+    return {"id":123,"body":f"{PREFIX} ADMIT TARGET=W01 GOV={SHA} OWNING={SHA} CONTROL={SHA}",
             "user":{"login":OWNER,"id":OWNER_ID},"author_association":"OWNER",
             "issue_url":"https://api.github.com/"+BASE+"/issues/4764","created_at":stamp,"updated_at":stamp}
 def rule():
@@ -27,6 +27,17 @@ class FixedControlTest(unittest.TestCase):
             with self.assertRaises(ValueError):fresh(c,NOW)
         for tail in (" "," REF=main"," EXTRA=x"):
             with self.assertRaises(ValueError):parse(comment()["body"]+tail)
+    def test_retired_d01_main_router_is_fail_closed(self):
+        for mode in ("ADMIT", "PROBE", "SYNC"):
+            body=f"{PREFIX} {mode} TARGET=D01 GOV={SHA} OWNING={SHA} CONTROL={LEGACY_SOURCE}"
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError,"DEV01_PUBLIC_PAGES_RETIRED"):
+                parse(body)
+        with self.assertRaisesRegex(ValueError,"DEV01_PUBLIC_PAGES_RETIRED"):
+            selected_tag({"target":"D01","control":LEGACY_SOURCE})
+        with self.assertRaisesRegex(ValueError,"DEV01_PUBLIC_PAGES_RETIRED"):
+            parse(f"{PREFIX} TARGET=D01 ACTION=deploy VERSION=0.8.4 SOURCE={SHA} TREE={SHA} RELEASE=123 ASSET=456 BYTES=789 SHA256="+
+                  "b"*64+f" PR=67 GOV={SHA} OWNING={SHA} CONTROL={LEGACY_SOURCE} PROBE=12")
+
     def test_new_fixed_ingress(self):
         for target in ("W01_APP", "W01_DEV"):
             body = (f"{PREFIX} TARGET={target} ACTION=deploy VERSION=0.1.0 SOURCE={SHA} TREE={SHA}"
@@ -55,7 +66,7 @@ class FixedControlTest(unittest.TestCase):
                       {"rules":[{"type":"creation"}]}):
             with self.assertRaises(ValueError):stable_ruleset({**rule(),**patch})
     def test_rename_candidate_does_not_replace_protected_v2(self):
-        for target in ("D01", "W01"):
+        for target in ("W01",):
             self.assertEqual(selected_tag({"target":target,"control":LEGACY_SOURCE}), LEGACY_TAG)
         self.assertEqual(selected_tag({"target":"W01","control":PREVIOUS_SOURCE}), PREVIOUS_TAG)
         for target in ("W01_APP","W01_DEV"):
