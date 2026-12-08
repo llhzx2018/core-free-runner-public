@@ -13,9 +13,15 @@ from urllib.parse import urlencode
 from scripts import pages_runtime as runtime
 from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, owner, require, parse_request
 
-TAG = "vf-pages-control-v2"
+TAG = "vf-pages-control-v3"
 REF = "refs/tags/" + TAG
-RULESET = "VF Pages production control lock v2"
+RULESET = "VF Pages production control lock v3"
+# Preserve the already protected v2 route. v3 is a separate WEB01 candidate,
+# not a global cutover or a replacement of the historical control object.
+LEGACY_TAG = "vf-pages-control-v2"
+LEGACY_SOURCE = "2261ae09e61ab0cab5a47179674bdc1971ff4acc"
+LEGACY_RULESET = "VF Pages production control lock v2"
+RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET}
 WORKFLOW = "pages-fixed-control.yml"
 PREFIX = "VF-S03-PAGES-FIXED-V1"
 BOT, BOT_ID = "github-actions[bot]", 41898282
@@ -50,35 +56,50 @@ def fresh(comment, now):
     require(0 <= age <= 3600, "STALE")
     return parse(comment.get("body"))
 
-def stable_ruleset(rule):
-    require(rule.get("name") == RULESET and rule.get("target") == "tag" and
+def selected_tag(q):
+    # Explicit exact control identity selects a single allowlisted version.
+    # Never try the other tag after a failed permission or identity check.
+    require(q.get("target") in TARGETS and isinstance(q.get("control"), str)
+            and re.fullmatch(HEX, q["control"]), "FIXED_CONTROL_SELECTION")
+    if q["control"] == LEGACY_SOURCE:
+        return LEGACY_TAG
+    require(q["target"] == "W01", "FIXED_CONTROL_TARGET")
+    return TAG
+
+
+def stable_ruleset(rule, tag=TAG):
+    require(tag in RULESETS, "FIXED_CONTROL_TAG")
+    require(rule.get("name") == RULESETS[tag] and rule.get("target") == "tag" and
             rule.get("source_type") == "Repository" and rule.get("source") == REPO and
             rule.get("enforcement") == "active", "FIXED_RULESET")
     refs = rule.get("conditions", {}).get("ref_name", {})
-    require(refs.get("include") == [REF] and refs.get("exclude") == [], "FIXED_RULESET_SCOPE")
+    require(refs.get("include") == ["refs/tags/" + tag] and refs.get("exclude") == [], "FIXED_RULESET_SCOPE")
     require({"creation","update","deletion"} <= {x.get("type") for x in rule.get("rules",[])}, "FIXED_RULESET_INCOMPLETE")
     # Non-admin reads may omit bypass list. Independent Owner/API configuration
     # proof and effective provider Environment tag-only restriction are mandatory.
     if "bypass_actors" in rule:
         require(rule["bypass_actors"] == [], "FIXED_RULESET_BYPASS")
 
-def control_identity(sha):
+def control_identity(sha, tag=TAG):
+    require(tag in RULESETS, "FIXED_CONTROL_TAG")
+    if tag == LEGACY_TAG:
+        require(sha == LEGACY_SOURCE, "FIXED_LEGACY_SOURCE")
     branch = runtime.gh(BASE + "/branches/main")
     head = branch.get("commit", {}).get("sha")
     require(isinstance(head,str) and re.fullmatch(HEX,head), "MAIN_IDENTITY")
     runtime.require_branch(branch, head)
     runtime.require_ancestor(REPO, sha, head)
-    tag = runtime.gh(BASE + "/git/ref/tags/" + TAG)
-    require(tag.get("ref") == REF and tag.get("object",{}).get("type") == "commit" and
-            tag["object"].get("sha") == sha, "FIXED_TAG_SOURCE")
+    ref = runtime.gh(BASE + "/git/ref/tags/" + tag)
+    require(ref.get("ref") == "refs/tags/" + tag and ref.get("object",{}).get("type") == "commit" and
+            ref["object"].get("sha") == sha, "FIXED_TAG_SOURCE")
     commit = runtime.gh(BASE + "/git/commits/" + sha)
     tree = commit.get("tree",{}).get("sha")
     require(commit.get("sha") == sha and isinstance(tree,str) and re.fullmatch(HEX,tree), "FIXED_TAG_TREE")
     rows = runtime.gh(BASE + "/rulesets?per_page=100")
     require(isinstance(rows,list) and len(rows)<100, "RULESET_INVENTORY")
-    matches = [x for x in rows if x.get("name")==RULESET]
+    matches = [x for x in rows if x.get("name")==RULESETS[tag]]
     require(len(matches)==1 and type(matches[0].get("id")) is int, "FIXED_RULESET_MISSING")
-    stable_ruleset(runtime.gh(BASE + "/rulesets/" + str(matches[0]["id"])))
+    stable_ruleset(runtime.gh(BASE + "/rulesets/" + str(matches[0]["id"])), tag)
     return tree
 
 def run_title(kind, target, comment):
@@ -158,12 +179,11 @@ def schedule_route():
     row=runtime.gh(BASE+"/actions/runs/"+str(run))
     run_identity(row,run,"schedule","main",schedule_title(run),OWNER,OWNER_ID,e["GITHUB_SHA"])
     schedule_age(row,datetime.now(timezone.utc))
-    tag=runtime.gh(BASE+"/git/ref/tags/"+TAG)
-    sha=tag.get("object",{}).get("sha")
-    require(isinstance(sha,str) and re.fullmatch(HEX,sha),"FIXED_TAG_SOURCE")
-    control_identity(sha)
+    # Rename admission does not switch the existing hourly activation.
+    # Moving scheduled writes to v3 belongs to the separately reviewed sync cutover.
+    control_identity(LEGACY_SOURCE, LEGACY_TAG)
     no_active_writer()
-    dispatch_native({"ref":TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":"W01"}})
+    dispatch_native({"ref":LEGACY_TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":"W01"}})
 
 # Queue operations cannot access private or provider credentials.
 LEGACY_PROBE = ".github/workflows/pages-readonly-probe.yml"
@@ -270,10 +290,11 @@ def route():
     router=runtime.gh(BASE+"/actions/runs/"+str(run))
     run_identity(router,run,"issue_comment","main",router_title(id),OWNER,OWNER_ID,e["GITHUB_SHA"])
     unique(inventory("issue_comment",c["created_at"]),run,router_title(id))
-    control_identity(q["control"])
+    tag = selected_tag(q)
+    control_identity(q["control"], tag)
     # Child validates the independent live comment, run identity and protected tag
     # itself. Neither router outputs nor uploaded scripts convey authorization.
-    args={"ref":TAG,"inputs":{"comment_id":str(id),"router_run":str(run),"kind":kind,"target":q["target"]}}
+    args={"ref":tag,"inputs":{"comment_id":str(id),"router_run":str(run),"kind":kind,"target":q["target"]}}
     if kind in ("deploy","sync"):
         no_active_writer()
     dispatch_native(args)
@@ -302,6 +323,7 @@ def child():
         return "sync",q,tree,id
     c,kind,q=live_comment(id)
     require(kind==inputs["kind"] and q["target"]==inputs["target"] and q["control"]==e["GITHUB_SHA"],"FIXED_REQUEST_BINDING")
+    require(selected_tag(q) == TAG, "FIXED_CONTROL_TARGET")
     tree=control_identity(q["control"])
     require(runtime.command("FIXED_LOCAL_TREE",["git","rev-parse","HEAD^{tree}"]).decode().strip()==tree,"FIXED_LOCAL_TREE")
     router=runtime.gh(BASE+"/actions/runs/"+str(router_id))
@@ -363,6 +385,7 @@ def private_authority():
 def download():
     private_authority()
     runtime.prepare_download()
+    runtime.put_output("repository", runtime.canonical_repository(runtime.request()["repository"]))
 
 def receipt():
     q=runtime.request()

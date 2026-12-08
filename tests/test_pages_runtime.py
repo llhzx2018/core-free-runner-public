@@ -138,3 +138,32 @@ export function publicFiles(site) {
             path = Path(d) / original.name
             path.write_bytes(original.read_bytes() + b"\n# unreviewed modification\n")
             self.assertIn("DEDICATED_WORKFLOW_BLOB_DRIFT", inspect_workflow(path)["failures"])
+
+
+class Web01RenameIdentityTest(unittest.TestCase):
+    def test_canonical_repository_old_and_new_exact_id(self):
+        from unittest.mock import patch, call
+        from scripts.pages_runtime import canonical_repository
+        for name in ("llhzx2018/site-products", "llhzx2018/site-web"):
+            row = dict(id=1482052934, full_name=name, private=True, default_branch="main")
+            with patch("scripts.pages_runtime.gh", side_effect=[row,row]) as gh:
+                self.assertEqual(canonical_repository("llhzx2018/site-products"),name)
+                self.assertEqual(gh.call_args_list,[call("repositories/1482052934"),call("repos/"+name)])
+            with patch("scripts.pages_runtime.gh", side_effect=[row,{**row,"full_name":"llhzx2018/other"}]):
+                with self.assertRaises(ValueError): canonical_repository("llhzx2018/site-products")
+
+    def test_identity_denial_no_fallback(self):
+        from unittest.mock import patch
+        from scripts.pages_runtime import canonical_repository
+        row = dict(id=1482052934, full_name="llhzx2018/site-web", private=True, default_branch="main")
+        for bad in ({"id":1},{"full_name":"other/site-web"},{"full_name":"llhzx2018/other"},
+                    {"private":False},{"default_branch":"dev"}):
+            with patch("scripts.pages_runtime.gh", return_value={**row,**bad}) as gh:
+                with self.assertRaises(ValueError): canonical_repository("llhzx2018/site-products")
+                self.assertEqual(gh.call_count,1)
+        with patch("scripts.pages_runtime.gh", side_effect=ValueError("GITHUB_READ_FAILED")) as gh:
+            with self.assertRaises(ValueError): canonical_repository("llhzx2018/site-products")
+            self.assertEqual(gh.call_count,1)
+        with patch("scripts.pages_runtime.gh") as gh:
+            with self.assertRaises(ValueError): canonical_repository("other/site-web")
+            gh.assert_not_called()

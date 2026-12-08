@@ -16,7 +16,7 @@ import sys
 from urllib.parse import urlencode, quote
 from urllib.request import Request, build_opener
 
-from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, require, validate_event, parse_probe
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, W01_NAMES, verified_repository, require, validate_event, parse_probe
 from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
                                              verify_handoff, verify_release, verify_release_metadata)
 from scripts.pages_readonly_target import _read_project, deployment_inventory, NoRedirect
@@ -51,9 +51,21 @@ def gh(path):
     return json.loads(command("GITHUB_READ", ["gh", "api", path],env=env))
 
 
+def canonical_repository(repo):
+    if repo in W01_NAMES:
+        # Identity discovery is a single predetermined lookup, not fallback on
+        # an authorization denial. Subsequent resource reads use only its result.
+        row = gh("repositories/" + str(TARGETS["W01"][1]))
+        name = verified_repository("W01", row)
+        require(verified_repository("W01", gh("repos/" + name)) == name,
+                "OWNING_CANONICAL_NAME_DRIFT")
+        return name
+    require(repo in {REPO, GOV, TARGETS["D01"][0]}, "FIXED_REPO")
+    return repo
+
+
 def repo_path(repo):
-    require(repo in {REPO, GOV, *(v[0] for v in TARGETS.values())}, "FIXED_REPO")
-    return "repos/" + repo
+    return "repos/" + canonical_repository(repo)
 
 
 def current(repo):
@@ -324,7 +336,7 @@ def prepare_download():
     names = {name, "RELEASE_PROVENANCE.json", "SHA256SUMS"}
     if q["target"] == "D01":
         names.add("vf-ui-registry-v" + q["version"] + ".zip")
-    args = ["gh", "release", "download", "v" + q["version"], "--repo", repo, "--dir", str(private)]
+    args = ["gh", "release", "download", "v" + q["version"], "--repo", base.removeprefix("repos/"), "--dir", str(private)]
     for n in sorted(names):
         args.extend(["--pattern", n])
     command("ORIGINAL_DOWNLOAD", args)

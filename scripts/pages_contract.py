@@ -12,6 +12,19 @@ TARGETS = {
     "D01": ("llhzx2018/dev-ui", 1480367609, "vf-ui"),
     "W01": ("llhzx2018/site-products", 1482052934, "vf-app"),
 }
+# Stable logical request identity; only the live numeric repository lookup may
+# select an allowed canonical checkout/API name. Never use rename as 403 fallback.
+W01_NAMES = frozenset(("llhzx2018/site-products", "llhzx2018/site-web"))
+
+def verified_repository(target, metadata):
+    expected, repository_id, _ = TARGETS[target]
+    names = W01_NAMES if target == "W01" else frozenset((expected,))
+    require(isinstance(metadata, dict) and type(metadata.get("id")) is int
+            and metadata["id"] == repository_id and metadata.get("full_name") in names
+            and metadata.get("private") is True and metadata.get("default_branch") == "main",
+            "OWNING_PRIVATE_IDENTITY")
+    return metadata["full_name"]
+
 HEX = r"[a-f0-9]{40}"
 REQUEST = re.compile(
     rf"VF-S03-PAGES-V1 TARGET=(D01|W01) ACTION=(deploy|rollback)"

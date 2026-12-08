@@ -33,6 +33,20 @@ class FixedControlTest(unittest.TestCase):
                       {"conditions":{"ref_name":{"include":["refs/tags/*"],"exclude":[]}}},
                       {"rules":[{"type":"creation"}]}):
             with self.assertRaises(ValueError):stable_ruleset({**rule(),**patch})
+    def test_rename_candidate_does_not_replace_protected_v2(self):
+        for target in ("D01", "W01"):
+            self.assertEqual(selected_tag({"target":target,"control":LEGACY_SOURCE}), LEGACY_TAG)
+        self.assertEqual(selected_tag({"target":"W01","control":SHA}), TAG)
+        for q in ({"target":"D01","control":SHA}, {"target":"unknown","control":LEGACY_SOURCE},
+                  {"target":"W01","control":"main"}):
+            with self.assertRaises(ValueError): selected_tag(q)
+        legacy={**rule(),"name":LEGACY_RULESET,
+                "conditions":{"ref_name":{"include":["refs/tags/"+LEGACY_TAG],"exclude":[]}}}
+        stable_ruleset(legacy, LEGACY_TAG)
+        with self.assertRaises(ValueError): stable_ruleset(legacy, TAG)
+        with self.assertRaises(ValueError): stable_ruleset(rule(), LEGACY_TAG)
+        with self.assertRaises(ValueError): control_identity(SHA, LEGACY_TAG)
+        with self.assertRaises(ValueError): control_identity(SHA, "main")
     def test_distinct_router_head_and_replay(self):
         title=router_title(123)
         row={"id":5,"head_sha":"c"*40,"repository":{"id":REPO_ID},"head_branch":"main",

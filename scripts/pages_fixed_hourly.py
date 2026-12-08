@@ -49,6 +49,7 @@ def authority():
         require(runtime.gh(base+"/actions/workflows/sync.yml/runs?"+urlencode({"status":status,"per_page":1})).get("total_count")==0,"HOURLY_NATIVE_ACTIVE")
     require(runtime.current(runtime.GOV)==gov and runtime.current(W01)==owning,"HOURLY_AUTHORITY_ADVANCED")
     runtime.put_output("gov",gov);runtime.put_output("owning",owning)
+    runtime.put_output("repository",runtime.canonical_repository(W01))
     print("W01_LIVE_AUTHORITY_AND_SINGLE_WRITER=PASS")
     return q,current,policy
 
@@ -115,7 +116,7 @@ def prepare(source_root):
     w01_inventory(q)
     private=ROOT/"issued";private.mkdir(mode=0o700)
     names={name,"RELEASE_PROVENANCE.json","SHA256SUMS"}
-    args=["gh","release","download",tag,"--repo",W01,"--dir",str(private)]
+    args=["gh","release","download",tag,"--repo",base.removeprefix("repos/"),"--dir",str(private)]
     for n in sorted(names):args.extend(["--pattern",n])
     runtime.command("W01_ORIGINAL_DOWNLOAD",args)
     require({x.name for x in private.iterdir()}==names,"HOURLY_ISSUED_ASSETS")
