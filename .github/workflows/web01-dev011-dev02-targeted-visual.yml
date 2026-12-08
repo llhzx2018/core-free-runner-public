@@ -1,0 +1,169 @@
+name: WEB01 Dev011 DEV02 official Starter targeted visual only
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  capture:
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'temporary/web01-dev011-dev02-real-visual-only' && github.actor == 'llhzx2018' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/dev-web
+          ref: f20870ee0b41068bc0a5065095e35c2dfe5b33b1
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: private-dev02-hold
+          persist-credentials: false
+      - name: Exact original archive and runtime dependencies
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          test "$(git -C private-dev02-hold rev-parse HEAD)" = f20870ee0b41068bc0a5065095e35c2dfe5b33b1
+          p=private-dev02-hold/release-inputs/v0.1.0/dev-web-starter-v0.1.0.tar.gz
+          test "$(stat -c%s "$p")" = 6810799
+          echo "41ad25abcca4af11344608df94b71317d6a8fb54f128bc44206de28911fbaec4  $p" | sha256sum -c
+          mkdir -m 700 "$RUNNER_TEMP/web01-d02-app" "$RUNNER_TEMP/web01-d02-data" "$RUNNER_TEMP/web01-d02-out"
+          tar -xzf "$p" -C "$RUNNER_TEMP/web01-d02-app"
+          test -f "$RUNNER_TEMP/web01-d02-app/vendor/autoload.php"
+          test -f "$RUNNER_TEMP/web01-d02-app/public/build/manifest.json"
+          test "$(cat "$RUNNER_TEMP/web01-d02-app/VERSION")" = 0.0.0
+          rm -rf private-dev02-hold
+          sudo apt-get update -qq >"$RUNNER_TEMP/web01-d02-apt.log" 2>&1
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq software-properties-common nginx libnss3-tools >>"$RUNNER_TEMP/web01-d02-apt.log" 2>&1
+          sudo add-apt-repository -y ppa:ondrej/php >>"$RUNNER_TEMP/web01-d02-apt.log" 2>&1
+          sudo apt-get update -qq >>"$RUNNER_TEMP/web01-d02-apt.log" 2>&1
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq php8.4-cli php8.4-fpm php8.4-sqlite3 php8.4-mbstring php8.4-xml php8.4-curl php8.4-zip php8.4-intl php8.4-bcmath >>"$RUNNER_TEMP/web01-d02-apt.log" 2>&1
+          sudo systemctl stop nginx php8.4-fpm || true
+          python3 -m venv "$RUNNER_TEMP/web01-d02-venv"
+          "$RUNNER_TEMP/web01-d02-venv/bin/pip" install playwright >"$RUNNER_TEMP/web01-d02-pip.log" 2>&1
+          "$RUNNER_TEMP/web01-d02-venv/bin/python" -m playwright install --with-deps chromium >"$RUNNER_TEMP/web01-d02-browser-install.log" 2>&1
+          echo DEV02_EXACT_OFFICIAL_STARTER_INPUT=PASS
+      - name: Capture real local HTTPS Starter with disposable SQLite installation
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          app="$RUNNER_TEMP/web01-d02-app"
+          tls="$RUNNER_TEMP/web01-d02-tls"; mkdir -m 700 "$tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tls/ca.key" -out "$tls/ca.crt" -days 2 -subj '/CN=WEB01 isolated visual CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -keyout "$tls/server.key" -out "$tls/server.csr" -subj '/CN=127.0.0.1' >/dev/null 2>&1
+          printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' >"$tls/extensions"
+          openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.crt" -CAkey "$tls/ca.key" -CAcreateserial -out "$tls/server.crt" -days 2 -extfile "$tls/extensions" >/dev/null 2>&1
+          mkdir -p "$HOME/.pki/nssdb"
+          certutil -N --empty-password -d "sql:$HOME/.pki/nssdb" 2>/dev/null || true
+          certutil -A -d "sql:$HOME/.pki/nssdb" -n web01-d02-visual-ca -t 'C,,' -i "$tls/ca.crt"
+          export APP_ENV=production APP_DEBUG=false APP_URL=https://127.0.0.1:18443 APP_NAME='VF Web Starter'
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          export VF_PRIVATE_ROOT="$RUNNER_TEMP/web01-d02-data" SESSION_DRIVER=file CACHE_STORE=file QUEUE_CONNECTION=sync
+          export SESSION_SECURE_COOKIE=true SESSION_HTTP_ONLY=true SESSION_SAME_SITE=strict
+          mkdir -p "$app/storage/framework/"{cache/data,sessions,views} "$app/storage/logs" "$app/bootstrap/cache"
+          sock="$tls/fpm.sock"
+          cat >"$tls/fpm.conf" <<CONF
+          [global]
+          error_log = $tls/fpm.log
+          daemonize = no
+          [starter]
+          listen = $sock
+          pm = static
+          pm.max_children = 2
+          clear_env = no
+          catch_workers_output = yes
+          security.limit_extensions = .php
+          CONF
+          php-fpm8.4 -y "$tls/fpm.conf" -F >"$tls/fpm-output.log" 2>&1 & fpmpid=$!
+          cat >"$tls/nginx.conf" <<CONF
+          worker_processes 1;
+          error_log $tls/nginx.log;
+          pid $tls/nginx.pid;
+          events { worker_connections 128; }
+          http {
+            access_log off;
+            include /etc/nginx/mime.types;
+            client_body_temp_path $tls/body;
+            proxy_temp_path $tls/proxy;
+            fastcgi_temp_path $tls/fastcgi;
+            uwsgi_temp_path $tls/uwsgi;
+            scgi_temp_path $tls/scgi;
+            server {
+              listen 127.0.0.1:18443 ssl;
+              server_name 127.0.0.1;
+              ssl_certificate $tls/server.crt;
+              ssl_certificate_key $tls/server.key;
+              root $app/public;
+              location / { try_files \$uri \$uri/ /index.php?\$query_string; }
+              location = /index.php {
+                include /etc/nginx/fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME $app/public/index.php;
+                fastcgi_param HTTPS on;
+                fastcgi_pass unix:$sock;
+              }
+              location ~ \.php$ { return 404; }
+            }
+          }
+          CONF
+          nginx -c "$tls/nginx.conf" -g 'daemon off;' >"$tls/nginx-output.log" 2>&1 & nginxpid=$!
+          trap 'kill "$nginxpid" "$fpmpid" 2>/dev/null || true' EXIT
+          ready=0
+          for i in $(seq 1 25); do if curl --cacert "$tls/ca.crt" -fsS "$APP_URL/setup" >/dev/null;then ready=1;break;fi;sleep 1;done
+          test "$ready" = 1
+          "$RUNNER_TEMP/web01-d02-venv/bin/python" - <<'PY'
+          import os,hashlib,json
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright,expect
+          root=Path(os.environ["RUNNER_TEMP"])/"web01-d02-out"
+          base=os.environ["APP_URL"]
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              page=browser.new_page(viewport={"width":1440,"height":900},device_scale_factor=1)
+              page.goto(base+"/setup",wait_until="networkidle")
+              expect(page.locator("#site_name")).to_be_visible()
+              page.screenshot(path=str(root/"dev02-starter-setup-1440.png"))
+              pw="DisposableDemo-891!"
+              for key,val in {"site_name":"VF Web Starter Demo","username":"demo-owner","password":pw,"password_confirmation":pw}.items():
+                  page.locator("#"+key).fill(val)
+              page.locator("#engine").select_option("sqlite")
+              page.get_by_role("button",name="Install",exact=True).click()
+              expect(page.get_by_role("heading",name="Sign in")).to_be_visible(timeout=30000)
+              page.locator("#username").fill("demo-owner")
+              page.locator("#password").fill(pw)
+              page.get_by_role("button",name="Sign in",exact=True).click()
+              expect(page.get_by_role("heading",name="VF Web Starter Demo")).to_be_visible(timeout=30000)
+              page.goto(base+"/dashboard",wait_until="networkidle")
+              expect(page.get_by_role("heading",name="VF Web Starter Demo")).to_be_visible()
+              page.screenshot(path=str(root/"dev02-starter-dashboard-1440.png"))
+              page.goto(base+"/settings/accounts",wait_until="networkidle")
+              expect(page.get_by_role("heading",name="账户与权限")).to_be_visible()
+              page.screenshot(path=str(root/"dev02-starter-accounts-1440.png"))
+              browser.close()
+          files=[{"name":f.name,"bytes":f.stat().st_size,"sha256":hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(root.glob("*.png"))]
+          assert len(files)==3
+          (root/"VISUAL_RECEIPT.json").write_text(json.dumps({"schema":"vf.web01.dev02.targeted-visual/1","source":"65260ea3366a90923a08ec5d28e3946c150271c3","hold":"f20870ee0b41068bc0a5065095e35c2dfe5b33b1","starter_sha256":"41ad25abcca4af11344608df94b71317d6a8fb54f128bc44206de28911fbaec4","run_id":int(os.environ["GITHUB_RUN_ID"]),"scope":"actual official Starter original; disposable local HTTPS SQLite; no update or production","files":files},indent=2)+"\n")
+          for f in files: print("DEV02_VISUAL",f["name"],f["bytes"],f["sha256"])
+          print("DEV02_TARGETED_VISUAL_CAPTURE=PASS")
+          PY
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVVekNDQXJ1Z0F3SUJBZ0lVTDN2Vml1UHJqa1phdEF3VXQ3c1dDOU1Qdnhnd0RRWUpLb1pJaHZjTkFRRUwKQlFBd09URTNNRFVHQTFVRUF3d3VWMFZDTURFZ1JHVjJNREV4SUhSeVlXNXphV1Z1ZENCd2NtbDJZWFJsSUhacApjM1ZoYkNCeVpXTmxhWFpsY2pBZUZ3MHlOakV5TURnd09UUTRNamhhRncweU5qRXlNVEF3T1RRNE1qaGFNRGt4Ck56QTFCZ05WQkFNTUxsZEZRakF4SUVSbGRqQXhNU0IwY21GdWMybGxiblFnY0hKcGRtRjBaU0IyYVhOMVlXd2cKY21WalpXbDJaWEl3Z2dHaU1BMEdDU3FHU0liM0RRRUJBUVVBQTRJQmp3QXdnZ0dLQW9JQmdRQzRFK2VxUjQydQpKOXpHUVVKT1NFWHBnY0pXZWZ0Y3pwclVyYnQyV2tpaFZCWEhkckNGYXpneHhReUlHSExPWlYyS3N6bDBrTldiCjIzaVFSZXJDclV4bFpNaXc2Mk5qOXhHeTZYRTB1Q3lNNk1OMlZPcmR0WEUxbGtHWHI3NDd5U3BWbjRHWjZoZE0KZkdMTHVRTFhjRjNYL1hndWZwSmdaaW9WUGIrbjBaMGdiSHF6N0RGUkMxWW1mdDNNUGN2QlRMWDB5aWQ2MnFxVgpwV3R6U2ZwcFpaeVloejdZU2JyeUpIOUsvdHo4d1ZiR3k0M21oK1NMVkJPVzAzTzIvQ01aaU95eUlBUE5vaGc5Cm50TDVYN0Z2a1ZUMkRjN2NBRG4ySm54MnNxeTR3ZFpzSG51L3lMUjM3TVpMOW1tczBRc0p5TGVYRFYwMnhqRysKaGxzbUIvVk5DakhBeVIzOHY1YjlnYldGRWdYVGd3TzZNeXU5Y05jNlY2WVI0SnFhTWFaYXpXRjR2SFJ2WSs3KwpObTlIYmdRVnRIVU9aeFp1a0N2QnFhckMrZkNoa2w5bzFTVlM0SXU3L0lxdS9VZlhyT3VVWDlKWStpWFpzZ09WCk1QVEUwM0x1MEFkc2RxZE5yODRsZ3RwQXNEUTlqVmZURkpBNGZzT05pYmxNT0FNS1ZESDYzZlVDQXdFQUFhTlQKTUZFd0hRWURWUjBPQkJZRUZHdHpJNDNCN2RCbGVndWd1dGozOHVpa3haZnZNQjhHQTFVZEl3UVlNQmFBRkd0egpJNDNCN2RCbGVndWd1dGozOHVpa3haZnZNQThHQTFVZEV3RUIvd1FGTUFNQkFmOHdEUVlKS29aSWh2Y05BUUVMCkJRQURnZ0dCQUNDR3VrS3JwRHV3SlE2NzZseHVLbnJ3NXQrS0s0QWU0QlJVZnp3alRoOFV4M2g1TmFZakZEVnkKTWFlZURKelYxS21ZdDdEMkpLbEZzMUYwV29pRUNRQzhHRXplWGV0a2JtK0YvUjJieTY0Qk5QQWVLZFdRaTkxagpjVXlweHlsVUlSQUR5OWJpN3FITXltRVZTRmtQeFgzL095ajZTRjRWdXBFSXNGMmt6Nkt4NEhVRlJnSHAwOVpLCkIyOXFoOEFBS2RPQzVERC9GM0dMMTYwdDNseStSYS9FRndDck5yWFlwbWNHNTY1a2lWQUZ0WXYvYllPZUMvY0oKbU5yTlM1NlhjdWh1cFNRanpGRWZUUFg3eFhRRTFzZnhBRWdQZFdkY0JOUUZiTXpFczc4YS9HKzlLYXpFTGwyLwp2V0FsbUNoNGlUWWZwaUYwZVEwQjV1VHoxREpiMjNkN1k5QmQ0c3JhVWc2NXB3am9TQzl5b1VUSW5pZXVsQkhmCjltSTduZXJiS0piNndvSkVzTFdIdlppVUxEcVkyUWpyUHZrZm95RUFTVVNOS2NENWtSZXVWRlRjRyttRWpTeGQKR2lUWWJsV3NIeWlkb0VaV002MWN3S09DdStIcHFzem52c1R2c1RvUEMyVWdaZTlNWUlUdXZsUTQyWjc3dGJjMApNcFMrUXdtM0JRPT0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=' | base64 -d > "$tls/recipient.pem"
+          test "$(openssl x509 -in "$tls/recipient.pem" -noout -fingerprint -sha256 | cut -d= -f2)" = '01:31:4C:94:A8:F8:AD:30:B1:77:55:70:17:E6:18:E7:00:F2:65:13:CF:9F:94:BD:98:AB:B8:50:1B:D0:AE:73'
+          tar -C "$RUNNER_TEMP/web01-d02-out" -czf "$tls/visuals.tar.gz" .
+          mkdir -m 700 "$RUNNER_TEMP/web01-d02-encrypted"
+          openssl cms -encrypt -binary -aes256 -in "$tls/visuals.tar.gz" -out "$RUNNER_TEMP/web01-d02-encrypted/visuals.cms" -outform DER "$tls/recipient.pem"
+          sha256sum "$RUNNER_TEMP/web01-d02-encrypted/visuals.cms"
+          echo DEV02_TARGETED_ENCRYPTED_HANDOFF=PASS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web01-dev011-dev02-targeted-visuals-encrypted
+          path: ${{ runner.temp }}/web01-d02-encrypted/visuals.cms
+          retention-days: 7
+          if-no-files-found: error
+      - name: Purge all private code, data, screenshots and local TLS materials
+        if: always()
+        run: |
+          set +x
+          certutil -D -d "sql:$HOME/.pki/nssdb" -n web01-d02-visual-ca 2>/dev/null || true
+          rm -rf private-dev02-hold "$RUNNER_TEMP"/web01-d02-*
+          test ! -e private-dev02-hold
+          echo DEV02_TARGETED_PRIVATE_CLEANUP=PASS
