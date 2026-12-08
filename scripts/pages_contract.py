@@ -77,6 +77,9 @@ def parse_request(body):
     match = REQUEST.fullmatch(body) if isinstance(body, str) else None
     require(match, "EXACT_REQUEST")
     result = dict(zip(FIELDS, match.groups()))
+    # Owner 2026-12-08: DEV01 standalone public Pages write/rollback is retired.
+    # Keep TARGETS["D01"] strictly as historical provider identity for prior evidence.
+    require(result["target"] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     result.update(zip(("repository", "repository_id", "pages_project"), TARGETS[result["target"]]))
     return result
 
@@ -133,4 +136,5 @@ def validate_event(event, context, live_comment, now, designated_pr, parser=pars
 def parse_probe(body):
     match = re.fullmatch(r"VF-S03-PAGES-READONLY-V1 TARGET=(D01|W01) CONTROL=([a-f0-9]{40})", body) if isinstance(body, str) else None
     require(match, "EXACT_READONLY_REQUEST")
+    require(match[1] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     return {"target": match[1], "control": match[2]}

@@ -13,7 +13,7 @@ class PagesPreflightTests(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
         self.control = "e" * 40
-        self.body = ("VF-S03-PAGES-V1 TARGET=D01 ACTION=deploy VERSION=0.8.4 SOURCE=" + "a"*40 +
+        self.body = ("VF-S03-PAGES-V1 TARGET=W01 ACTION=deploy VERSION=0.8.4 SOURCE=" + "a"*40 +
                      " TREE=" + "b"*40 + " RELEASE=123 ASSET=456 BYTES=789 SHA256=" + "c"*64 +
                      " PR=67 GOV=" + "d"*40 + " OWNING=" + "f"*40 + " CONTROL=" + self.control)
         self.user = {"login": "llhzx2018", "id": 211045687}
@@ -34,11 +34,12 @@ class PagesPreflightTests(unittest.TestCase):
                               self.now, 9)
 
     def test_fixed_projects(self):
-        self.assertEqual(self.admit()["pages_project"], "vf-ui")
-        self.assertEqual(parse_request(self.body.replace("TARGET=D01", "TARGET=W01"))["pages_project"], "vf-app")
+        self.assertEqual(self.admit()["pages_project"], "vf-app")
+        with self.assertRaisesRegex(ValueError,"DEV01_PUBLIC_PAGES_RETIRED"):
+            parse_request(self.body.replace("TARGET=W01", "TARGET=D01"))
 
     def test_arbitrary_targets_and_extra_fields_denied(self):
-        for body in (self.body.replace("TARGET=D01", "TARGET=A01"), self.body + " PROJECT=other",
+        for body in (self.body.replace("TARGET=W01", "TARGET=A01"), self.body + " PROJECT=other",
                      self.body + "\n", self.body.replace("ACTION=deploy", "ACTION=sync")):
             with self.subTest(body=body[:60]), self.assertRaises(ValueError):
                 parse_request(body)

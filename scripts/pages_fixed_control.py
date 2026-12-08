@@ -44,6 +44,7 @@ def parse(body):
     m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01|W01_APP|W01_DEV) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
     require(m is not None, "FIXED_REQUEST")
     q = dict(zip(("target", "gov", "owning", "control"), m.groups()[1:]))
+    require(q["target"] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     if q["target"] in WEB01_SITES:
         b = web01_site_binding(q["target"], "0.0.0")
         q.update({k:b[k] for k in ("site_id","repository","repository_id","pages_project")})
@@ -65,6 +66,7 @@ def fresh(comment, now):
     return parse(comment.get("body"))
 
 def selected_tag(q):
+    require(q.get("target") != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     # Explicit exact control identity selects a single allowlisted version.
     # Never try the other tag after a failed permission or identity check.
     require((q.get("target") in TARGETS or q.get("target") in WEB01_SITES) and isinstance(q.get("control"), str)

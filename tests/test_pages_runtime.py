@@ -119,16 +119,18 @@ export function publicFiles(site) {
 
     def test_readonly_exact_target_and_successful_main_run(self):
         sha = "e" * 40
-        q = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha)
-        self.assertEqual(q["target"], "D01")
+        with self.assertRaisesRegex(ValueError,"DEV01_PUBLIC_PAGES_RETIRED"):
+            parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha)
+        q = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL=" + sha)
+        self.assertEqual(q["target"], "W01")
         with self.assertRaises(ValueError):
-            parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha + " ACTION=deploy")
+            parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL=" + sha + " ACTION=deploy")
         run = {"head_sha": sha, "event": "issue_comment", "status": "completed", "conclusion": "success",
                "run_attempt": 1, "actor": {"id": 211045687}, "triggering_actor": {"id": 211045687},
-               "display_title": "VF-S03-PAGES-READONLY-V1 D01 comment-1"}
+               "display_title": "VF-S03-PAGES-READONLY-V1 W01 comment-1"}
         self.assertTrue(valid_probe_run(run, q))
         for patch in ({"head_sha": "f"*40}, {"conclusion": "failure"}, {"run_attempt": 2},
-                      {"display_title": "VF-S03-PAGES-READONLY-V1 W01 comment-1"}):
+                      {"display_title": "VF-S03-PAGES-READONLY-V1 D01 comment-1"}):
             self.assertFalse(valid_probe_run({**run, **patch}, q))
 
     def test_dedicated_workflow_tampering_is_denied(self):
