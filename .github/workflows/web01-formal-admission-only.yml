@@ -1,0 +1,143 @@
+name: WEB01 focused source-formal admission (temporary)
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - '.github/workflows/web01-formal-admission-only.yml'
+permissions:
+  contents: read
+concurrency:
+  group: web01-formal-admission-20261208
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'llhzx2018/system-runner-public' && github.actor == 'llhzx2018' && github.event.pull_request.user.login == 'llhzx2018' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'temporary/web01-formal-admission-only-20261208'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Read exact WEB01 PR29 private source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/site-web
+          ref: f4fa1c6804c2fda9b6daa4c7bf084b8a5bd06208
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: product-private
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Read existing pinned DEV01 design source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/dev-ui
+          ref: 20a21a283d5ebadb567261886b92f5d0cab0088e
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: design-private
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify focused new code only and exact source identities
+        run: |
+          set -euo pipefail
+          set +x
+          test "$(git -C product-private rev-parse HEAD)" = f4fa1c6804c2fda9b6daa4c7bf084b8a5bd06208
+          test "$(git -C product-private rev-parse HEAD^{tree})" = 71b99cc77a244129c0d3d27a1d40876c21f1e50f
+          test "$(git -C design-private rev-parse HEAD)" = 20a21a283d5ebadb567261886b92f5d0cab0088e
+          test "$(git -C design-private rev-parse HEAD^{tree})" = dc1c008e9e956310ffd168462ba7f0dbde868f47
+          cd product-private
+          test "$(cat VERSION)" = 0.5.0
+          python3 -B -m unittest discover -s tests -p test_site_formal.py
+          node --check tests/multisite.browser.mjs
+          echo WEB01_FORMAL_FOCUSED_NEGATIVES=PASS
+      - name: Recompile exact source to two independent unissued formal packages
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          cd product-private
+          export D01_CONSUMER_ROOT="$PWD"
+          bash scripts/install-d01-v083.sh > "$RUNNER_TEMP/web01-formal-install.log" 2>&1
+          npm ci --ignore-scripts --no-audit --no-fund > "$RUNNER_TEMP/web01-formal-npm.log" 2>&1
+          npm run build:d01 > "$RUNNER_TEMP/web01-formal-vite.log" 2>&1
+          cp node_modules/vue/LICENSE src/site/vue-license.txt
+          python3 -B tests/build_fixture.py "$RUNNER_TEMP/web01-formal-fixture" > "$RUNNER_TEMP/web01-formal-fixture.log" 2>&1
+          python3 -B scripts/site_formal.py --site app --version 0.6.0 --catalog "$RUNNER_TEMP/web01-formal-fixture/catalog.json" --out "$RUNNER_TEMP/web01-formal-app"
+          python3 -B scripts/site_formal.py --site dev --version 0.1.0 --design-checkout "$GITHUB_WORKSPACE/design-private" --out "$RUNNER_TEMP/web01-formal-dev"
+          echo WEB01_TWO_FORMAL_SOURCE_BUILDS=PASS
+      - name: Verify exact private packages against SYS03 new formal admission
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          python3 -B - <<'PY'
+          import hashlib,json,os,stat,zipfile
+          from pathlib import Path
+          t=Path(os.environ['RUNNER_TEMP'])
+          def digest(data):return hashlib.sha256(data).hexdigest()
+          for sid,version in [('app','0.6.0'),('dev','0.1.0')]:
+              root=t/('web01-formal-'+sid)
+              tag=sid+'-v'+version
+              name='vf-'+sid+'-site-'+tag+'.zip'
+              package=root/name
+              manifest=json.loads((root/'site-manifest.json').read_bytes())
+              prov=json.loads((root/'RELEASE_PROVENANCE.json').read_bytes())
+              assert manifest['schema']=='vf.web.candidate-public/1' and manifest['site_id']==sid
+              assert manifest['version']==version and manifest['status']=='candidate'
+              assert package.stat().st_size==manifest['bytes'] and digest(package.read_bytes())==manifest['sha256']
+              assert prov['status']=='formal-eligible-not-issued' and prov['release_id'] is None and prov['asset_id'] is None
+              assert prov['source']=='f4fa1c6804c2fda9b6daa4c7bf084b8a5bd06208'
+              assert prov['tree']=='71b99cc77a244129c0d3d27a1d40876c21f1e50f'
+              assert prov['tag']==tag and prov['pages_project']=='vf-'+sid
+              assert prov['asset_bytes']==manifest['bytes'] and prov['asset_sha256']==manifest['sha256']
+              assert set(p.name for p in root.iterdir())=={name,'site-manifest.json','RELEASE_PROVENANCE.json','SHA256SUMS'}
+              sums=(root/'SHA256SUMS').read_text()
+              for f in [package,root/'site-manifest.json',root/'RELEASE_PROVENANCE.json']:
+                  assert digest(f.read_bytes())+'  '+f.name in sums
+              with zipfile.ZipFile(package) as z:
+                  assert z.testzip() is None
+                  names=z.namelist()
+                  assert len(names)==len(set(names))==manifest['file_count']
+                  assert set(names)==set(manifest['files'])
+                  files={n:z.read(n) for n in names}
+                  for info in z.infolist():assert not stat.S_ISLNK(info.external_attr>>16)
+                  for n,b in files.items():
+                      assert manifest['files'][n]=={'bytes':len(b),'sha256':digest(b)}
+              if sid=='app':
+                  assert len(files)==17 and 'release.json' not in files and 'catalog.json' in files
+              else:
+                  assert len(files)>100 and 'catalog.json' not in files
+                  release=json.loads(files['release.json'])
+                  assert release['site_id']=='dev' and release['version']==version and release['status']=='formal-eligible'
+              print('WEB01_FORMAL_PACKAGE_BYTES=PASS;SITE='+sid+';FILES='+str(len(files))+';BYTES='+str(manifest['bytes'])+';SHA256='+manifest['sha256']+';NOT_ISSUED=YES')
+          PY
+      - name: Run real compiled formal site browser at three widths (new metadata only)
+        run: |
+          set -euo pipefail
+          set +x
+          cd product-private
+          npx playwright install chromium > "$RUNNER_TEMP/web01-formal-chromium.log" 2>&1
+          python3 -B - <<'PY'
+          import os,subprocess,zipfile
+          from pathlib import Path
+          t=Path(os.environ['RUNNER_TEMP'])
+          for sid,version in [('app','0.6.0'),('dev','0.1.0')]:
+              pack=t/('web01-formal-'+sid)/('vf-'+sid+'-site-'+sid+'-v'+version+'.zip')
+              out=t/('web01-formal-unpacked-'+sid)
+              out.mkdir(mode=0o700)
+              with zipfile.ZipFile(pack) as z:z.extractall(out)
+              with (t/('web01-formal-browser-'+sid+'.log')).open('wb') as log:
+                  r=subprocess.run(['node','tests/multisite.browser.mjs',sid,str(out)],
+                                   stdout=log,stderr=subprocess.STDOUT,timeout=170)
+              assert r.returncode==0, 'WEB01_FORMAL_BROWSER_'+sid+'_FAIL'
+              print('WEB01_FORMAL_BROWSER_'+sid+'=PASS;VIEWPORTS=390,768,1440')
+          PY
+      - name: Secure cleanup of private sources and unissued packages
+        if: always()
+        run: |
+          set +x
+          rm -rf -- product-private design-private "$RUNNER_TEMP/web01-formal-fixture" "$RUNNER_TEMP/web01-formal-app" "$RUNNER_TEMP/web01-formal-dev" "$RUNNER_TEMP/web01-formal-unpacked-app" "$RUNNER_TEMP/web01-formal-unpacked-dev"
+          rm -f -- "$RUNNER_TEMP"/web01-formal-*.log
+          test ! -e product-private
+          test ! -e design-private
+          test ! -e "$RUNNER_TEMP/web01-formal-app"
+          test ! -e "$RUNNER_TEMP/web01-formal-dev"
+          echo TRANSIENT_PRIVATE_CHECKOUT_CLEANUP=PASS
