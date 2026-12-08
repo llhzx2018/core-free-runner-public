@@ -1,0 +1,113 @@
+name: WEB01 App targeted live catalog and browser diagnosis
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/web01-app-online-browser-only.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: ${{ github.repository_id == '1334918847' && github.actor_id == '211045687' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'temporary/web01-app-online-browser-only' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/site-web
+          ref: 3e314e6ee787cefb0209e529a8822d049254c77c
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: private-owning
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: 16139112794
+          run-id: 47996837401
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/app-handoff
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.16.0'
+      - name: Verify exact existing handoff, no original download or rebuild
+        run: |
+          set -euo pipefail
+          test "$(git -C private-owning rev-parse HEAD)" = 3e314e6ee787cefb0209e529a8822d049254c77c
+          test "$(git -C private-owning hash-object tests/multisite.browser.mjs)" = 7fe9086f7e866b81ebcd893330ffeaf3313d8522
+          python3 -B - <<'PY'
+          import os,hashlib,json
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])/"app-handoff"
+          m=json.loads((p/"manifest.json").read_text())
+          assert hashlib.sha256(json.dumps(m,sort_keys=True,separators=(",",":")).encode()).hexdigest()=="47901c3e6da02981d5e7f115d49dc024464189067b4f934375a8c15bc8e71656"
+          actual={x.relative_to(p/"site").as_posix():{"bytes":x.stat().st_size,"sha256":hashlib.sha256(x.read_bytes()).hexdigest()} for x in (p/"site").rglob("*") if x.is_file()}
+          assert actual==m["files"] and len(actual)==17
+          print("EXACT_EXISTING_HANDOFF=PASS;FILES=17")
+          PY
+          cd private-owning
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium
+      - name: Diagnose live catalog and browser on both exact public hosts
+        working-directory: private-owning
+        run: |
+          set -euo pipefail
+          cat > .temporary-public-diagnostic.mjs <<'JS'
+          import {chromium} from '@playwright/test';
+          import {readFileSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          const root=process.env.RUNNER_TEMP+'/app-handoff/site';
+          const m=JSON.parse(readFileSync(process.env.RUNNER_TEMP+'/app-handoff/manifest.json'));
+          const digest=b=>createHash('sha256').update(b).digest('hex');
+          const browser=await chromium.launch({headless:true});
+          for(const host of ['vf-app.pages.dev','app.lanlihong.com']){
+            const origin='https://'+host,ctx=await browser.newContext({viewport:{width:1440,height:950}}),page=await ctx.newPage();
+            const safe=s=>String(s).replace(/[\r\n]/g,' ').slice(0,350);
+            page.on('console',x=>{if(x.type()==='error') console.log('PUBLIC_CONSOLE',host,safe(x.text()))});
+            page.on('pageerror',x=>console.log('PUBLIC_PAGEERROR',host,safe(x.message)));
+            page.on('requestfailed',x=>console.log('PUBLIC_REQUEST_FAILED',host,safe(new URL(x.url()).pathname),safe(x.failure()?.errorText)));
+            let match=0;
+            for(const name of Object.keys(m.files).filter(n=>n!=='_headers')){
+              const url=origin+'/'+(name==='index.html'?'':name.split('/').map(encodeURIComponent).join('/'));
+              try{
+                const r=await ctx.request.get(url,{maxRedirects:0,headers:{'Cache-Control':'no-cache'}});
+                const bytes=await r.body(),h=r.headers();
+                const ok=r.status()===200&&digest(bytes)===m.files[name].sha256;
+                if(ok)match++;
+                if(name==='catalog.json'||name==='index.html'||!ok)console.log('PUBLIC_RESPONSE',JSON.stringify({host,name,status:r.status(),mime:h['content-type'],cache:h['cache-control'],cfCache:h['cf-cache-status'],age:h.age,location:h.location,sha256:digest(bytes),match:ok,csp:h['content-security-policy'],noindex:h['x-robots-tag'],nosniff:h['x-content-type-options']}));
+                if(name==='catalog.json'){try{let j=JSON.parse(bytes);console.log('CATALOG_JSON',host,JSON.stringify({keys:Object.keys(j),schema:j.schema,projects:Array.isArray(j.projects)?j.projects.length:null}))}catch(e){console.log('CATALOG_PARSE_ERROR',host,safe(e.message))}}
+              }catch(e){console.log('PUBLIC_FETCH_ERROR',host,name,safe(e.message))}
+            }
+            const redirect=await ctx.request.get(origin+'/index.html',{maxRedirects:0});
+            console.log('INDEX_HTML_ROUTE',host,redirect.status(),redirect.headers().location||'');
+            console.log('PUBLIC_BYTES',host,match,'/16');
+            try{
+              await page.goto(origin+'/',{waitUntil:'networkidle',timeout:25000});
+              const body=await page.locator('body').innerText();
+              console.log('LIVE_BODY_STATE',host,JSON.stringify({indexUnavailable:body.includes('索引暂不可用'),nav:body.includes('项目总览'),docs:body.includes('文档中心'),releases:body.includes('发行中心'),mainLength:(await page.locator('#main').innerText()).length}));
+              let r=await page.evaluate(async()=>{try{let x=await fetch('catalog.json',{cache:'no-cache'});let j=await x.json();return {status:x.status,type:x.headers.get('content-type'),keys:Object.keys(j),projects:j.projects?.length}}catch(e){return {error:String(e)}}});
+              console.log('IN_BROWSER_CATALOG',host,JSON.stringify(r));
+            }catch(e){console.log('LIVE_PAGE_ERROR',host,safe(e.message))}
+            await ctx.close();
+          }
+          await browser.close();
+          JS
+          node .temporary-public-diagnostic.mjs
+      - name: Run unchanged exact owning verifier on both public hosts, report sanitized assertion
+        working-directory: private-owning
+        run: |
+          set +e
+          failed=0
+          for host in vf-app.pages.dev app.lanlihong.com; do
+            node tests/multisite.browser.mjs app "$RUNNER_TEMP/app-handoff/site" --online "https://$host" >"$RUNNER_TEMP/online-$host.log" 2>&1
+            rc=$?
+            grep -E 'WEB01_ONLINE_(BROWSER=PASS|BYTES=PASS|FILE_STATUS:|FILE_BYTES:)|Error: (APP_|SITE_TITLE|ENTRY_STATUS|ROBOTS_MISSING|SECURITY_HEADERS_MISSING|HORIZONTAL_OVERFLOW|BROWSER_JS_OR_HTTP_ERROR|WEB01_)' "$RUNNER_TEMP/online-$host.log" | cut -c1-350 | head -15
+            echo "EXACT_OWNING_VERIFIER_HOST=$host;EXIT=$rc"
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+          done
+          exit "$failed"
+      - name: Private workspace cleanup
+        if: always()
+        run: |
+          rm -rf -- private-owning "$RUNNER_TEMP/app-handoff" "$RUNNER_TEMP/online-vf-app.pages.dev.log" "$RUNNER_TEMP/online-app.lanlihong.com.log"
+          test ! -e private-owning && test ! -e "$RUNNER_TEMP/app-handoff"
+          echo PRIVATE_INPUT_CLEANUP=PASS
