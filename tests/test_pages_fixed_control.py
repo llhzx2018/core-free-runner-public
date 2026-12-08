@@ -105,10 +105,10 @@ class FixedControlTest(unittest.TestCase):
                 require_fresh_receipt(stamp,now)
     def test_queue_cancellation_narrow_scope(self):
         c=comment()
-        c["body"]="VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL="+SHA
+        c["body"]="VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL="+SHA
         row={"id":5,"repository":{"id":REPO_ID},"event":"issue_comment","head_branch":"main",
              "run_attempt":1,"actor":c["user"],"triggering_actor":c["user"],"head_sha":SHA,
-             "path":LEGACY_PROBE,"display_title":"VF-S03-PAGES-READONLY-V1 D01 comment-123","status":"waiting"}
+             "path":LEGACY_PROBE,"display_title":"VF-S03-PAGES-READONLY-V1 W01 comment-123","status":"waiting"}
         j={"name":"S03 Cloudflare GET-only","status":"waiting","steps":[]}
         self.assertTrue(queue_candidate(row,[j],c,"b"*40,NOW))
         self.assertFalse(queue_candidate(row,[j],c,SHA,NOW))
