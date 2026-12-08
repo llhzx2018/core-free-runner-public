@@ -18,7 +18,7 @@ from urllib.request import Request, build_opener
 
 from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, W01_NAMES, WEB01_SITES, web01_site_binding, verified_repository, require, validate_event, parse_probe
 from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
-                                             verify_handoff, verify_release, verify_release_metadata, verify_web01_build_manifest)
+                                             verify_handoff, verify_release, verify_release_metadata, verify_web01_build_manifest, verify_web01_original_sidecars)
 from scripts.pages_readonly_target import _read_project, deployment_inventory, NoRedirect, project_identity
 
 ROOT = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "s03-pages-run"
@@ -299,6 +299,9 @@ def recheck_web01_adoption(q):
     acceptance = text_file(q["repository"], "docs/authority/ACCEPTANCE_MATRIX.md", q["owning"])
     documents = (gov, owning, acceptance)
     require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
+    control_marker = "S03_FIXED_PAGES_CONTROL=" + q["control"] + ":" + q["fixed_tree"]
+    require(all([line for line in doc.splitlines() if line.startswith("S03_FIXED_PAGES_CONTROL=")]
+                == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
     if q["fixed_kind"] in ("deploy","sync"):
         identity = "S03_WEB01_PROJECT=" + q["site_id"] + ":" + q["project_sha256"]
         writer = "S03_WEB01_WRITER_ACTIVE=" + q["site_id"]
@@ -471,10 +474,12 @@ def prepare_stage(source):
                  for p in owning_site.rglob("*") if p.is_file()} == files, "D01_OWNING_BYTES")
     elif q["target"] in WEB01_SITES:
         private = ROOT / "release"
-        verify_web01_build_manifest(q, files,
-            json.loads((private / "RELEASE_PROVENANCE.json").read_text()),
-            json.loads((private / "site-manifest.json").read_text()))
-        verify_web01_owning_receipt(q,source,private/"RELEASE_PROVENANCE.json")
+        runtime_receipt = verify_web01_original_sidecars(q, files, private)
+        receipt_path = ROOT / "web01-runtime-receipt.json"
+        with receipt_path.open("x") as stream:
+            json.dump(runtime_receipt, stream, sort_keys=True)
+        receipt_path.chmod(0o600)
+        verify_web01_owning_receipt(q,source,receipt_path)
         if q["target"] == "W01_APP":
             env = {k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
             command("WEB01_APP_PUBLIC_PROJECTION", [sys.executable,"-B","-c",

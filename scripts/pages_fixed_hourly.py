@@ -15,7 +15,7 @@ from scripts import pages_runtime as runtime
 from scripts import pages_fixed_control as fixed
 from scripts.pages_contract import require, web01_site_binding
 from scripts.pages_release_admission import (checked_site,verify_release_metadata,verify_handoff,
-    handoff_manifest,digest,w01_inventory,SECRET,verify_release,verify_web01_build_manifest)
+    handoff_manifest,digest,w01_inventory,SECRET,verify_release,verify_web01_original_sidecars)
 from scripts.pages_readonly_target import _read_project,deployment_inventory,NoRedirect,project_identity
 
 W01="llhzx2018/site-products"
@@ -158,15 +158,20 @@ def prepare(source_root):
     issued_source=ROOT/"issued-source"
     runtime.command("W01_ISSUED_TREE",["git","-C",str(source_root),"worktree","add","--detach",str(issued_source),source])
     require(runtime.command("W01_ISSUED_TREE",["git","-C",str(issued_source),"rev-parse","HEAD^{tree}"]).decode().strip()==q["tree"],"HOURLY_SOURCE_TREE")
-    metadata=private/"release.json";metadata.write_text(json.dumps(release))
+    metadata=ROOT/"release-metadata.json";metadata.write_text(json.dumps(release))
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
     if not new:
         env["P10_ISSUED_SOURCE_ROOT"]=str(issued_source/"src/site")
         runtime.command("W01_OWNING_ISSUED_VERIFY",[sys.executable,"-B","src/sync/issued_template.py",str(metadata),str(private/name)],cwd=source_root,env=env)
     files=checked_site(q,private/name)
     if new:
-        verify_web01_build_manifest(q,files,provenance,json.loads((private/"site-manifest.json").read_text()))
-        runtime.verify_web01_owning_receipt(q,issued_source,private/"RELEASE_PROVENANCE.json")
+        # Runtime API metadata stays outside the immutable four-asset directory.
+        runtime_receipt = verify_web01_original_sidecars(q,files,private)
+        receipt_path = ROOT / "web01-runtime-receipt.json"
+        with receipt_path.open("x") as stream:
+            json.dump(runtime_receipt,stream,sort_keys=True)
+        receipt_path.chmod(0o600)
+        runtime.verify_web01_owning_receipt(q,issued_source,receipt_path)
     for n,data in files.items():
         if n not in ("_headers","catalog.json"):
             require(web_file(n)==data,"HOURLY_ONLINE_TEMPLATE_DRIFT")

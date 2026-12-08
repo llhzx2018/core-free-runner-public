@@ -57,7 +57,13 @@ class FixedControlTest(unittest.TestCase):
     def test_rename_candidate_does_not_replace_protected_v2(self):
         for target in ("D01", "W01"):
             self.assertEqual(selected_tag({"target":target,"control":LEGACY_SOURCE}), LEGACY_TAG)
-        self.assertEqual(selected_tag({"target":"W01","control":SHA}), TAG)
+        self.assertEqual(selected_tag({"target":"W01","control":PREVIOUS_SOURCE}), PREVIOUS_TAG)
+        for target in ("W01_APP","W01_DEV"):
+            self.assertEqual(selected_tag({"target":target,"control":PREVIOUS_SOURCE}), PREVIOUS_TAG)
+            self.assertEqual(selected_tag({"target":target,"control":SHA}), TAG)
+        with self.assertRaises(ValueError): selected_tag({"target":"W01","control":SHA})
+        with self.assertRaises(ValueError): control_identity(SHA, PREVIOUS_TAG)
+        with self.assertRaises(ValueError): control_identity(PREVIOUS_SOURCE, TAG)
         for q in ({"target":"D01","control":SHA}, {"target":"unknown","control":LEGACY_SOURCE},
                   {"target":"W01","control":"main"}):
             with self.assertRaises(ValueError): selected_tag(q)
