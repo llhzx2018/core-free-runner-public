@@ -12,7 +12,7 @@ import re
 import stat
 import zipfile
 
-from scripts.pages_contract import TARGETS, require, verified_repository
+from scripts.pages_contract import TARGETS, WEB01_SITES, require, verified_repository, web01_site_binding
 
 D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
 D01_ROOT = {"index.html", "release.json", "robots.txt"}
@@ -38,15 +38,29 @@ def verify_release_metadata(q, repo, tag, commit, release):
     """Independent byte-proof metadata only, not complete production admission."""
     version, source = q["version"], q["source"]
     verified_repository(q["target"], repo)
+    if q["target"] in WEB01_SITES:
+        binding = web01_site_binding(q["target"], version)
+        require(all(q.get(k) == binding[k] for k in
+                    ("site_id", "repository", "repository_id", "pages_project")),
+                "WEB01_SITE_BINDING")
+        require(re.fullmatch(r"[a-f0-9]{40}", source)
+                and re.fullmatch(r"[a-f0-9]{40}", q["tree"])
+                and re.fullmatch(r"[a-f0-9]{64}", q["sha256"])
+                and all(re.fullmatch(r"[1-9][0-9]{0,14}", q[k])
+                        for k in ("release", "asset", "bytes", "pr"))
+                and int(q["bytes"]) <= MAX_TOTAL, "WEB01_RELEASE_INPUT")
+        tag_name, name = binding["tag"], binding["asset_name"]
+    else:
+        tag_name = "v" + version
+        name = ("vf-ui-site-v" if q["target"] == "D01" else "vf-app-site-v") + version + ".zip"
     # Lightweight tags only in this initial adapter; annotated tags fail closed.
-    require(tag.get("ref") == "refs/tags/v" + version and tag.get("object", {}).get("type") == "commit"
+    require(tag.get("ref") == "refs/tags/" + tag_name and tag.get("object", {}).get("type") == "commit"
             and tag["object"].get("sha") == source, "FORMAL_TAG_SOURCE")
     require(commit.get("sha") == source and commit.get("tree", {}).get("sha") == q["tree"],
             "FORMAL_SOURCE_TREE")
-    require(release.get("id") == int(q["release"]) and release.get("tag_name") == "v" + version
+    require(release.get("id") == int(q["release"]) and release.get("tag_name") == tag_name
             and release.get("target_commitish") == source and release.get("draft") is False
             and release.get("prerelease") is False, "FORMAL_RELEASE")
-    name = ("vf-ui-site-v" if q["target"] == "D01" else "vf-app-site-v") + version + ".zip"
     matches = [a for a in release.get("assets", []) if a.get("name") == name]
     require(len(matches) == 1, "UNIQUE_SITE_ASSET")
     asset = matches[0]
@@ -58,7 +72,8 @@ def verify_release_metadata(q, repo, tag, commit, release):
 
 def verify_release(q, repo, tag, commit, release, pr):
     name = verify_release_metadata(q, repo, tag, commit, release)
-    _, expected_id, _ = TARGETS[q["target"]]
+    expected_id = (TARGETS["W01"][1] if q["target"] in WEB01_SITES
+                   else TARGETS[q["target"]][1])
     source = q["source"]
     require(pr.get("number") == int(q["pr"]) and pr.get("merged") is True
             and pr.get("merge_commit_sha") == source and pr.get("base", {}).get("ref") == "main"

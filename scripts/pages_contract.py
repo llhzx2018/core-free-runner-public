@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from types import MappingProxyType
 
 REPO = "llhzx2018/system-runner-public"
 REPO_ID = 1334918847
@@ -16,8 +17,33 @@ TARGETS = {
 # select an allowed canonical checkout/API name. Never use rename as 403 fallback.
 W01_NAMES = frozenset(("llhzx2018/site-products", "llhzx2018/site-web"))
 
+# New site identities are separate from legacy request targets. Merely adding
+# an entry here cannot enable any existing deployment or provider workflow.
+WEB01_SITES = MappingProxyType({
+    "W01_APP": ("app", "vf-app", "app-v", True),
+    "W01_DEV": ("dev", "vf-dev", "dev-v", False),
+})
+
+
+def web01_site_binding(target, version):
+    require(isinstance(target, str) and target in WEB01_SITES, "WEB01_SITE_TARGET")
+    require(isinstance(version, str) and re.fullmatch(
+        r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version),
+        "WEB01_FORMAL_VERSION")
+    site, project, prefix, hourly = WEB01_SITES[target]
+    tag = prefix + version
+    return {"target": target, "site_id": site, "repository": "llhzx2018/site-web",
+            "repository_id": TARGETS["W01"][1], "pages_project": project,
+            "tag": tag, "asset_name": "vf-" + site + "-site-" + tag + ".zip",
+            "hourly": hourly}
+
+
 def verified_repository(target, metadata):
-    expected, repository_id, _ = TARGETS[target]
+    if target in WEB01_SITES:
+        expected, repository_id = "llhzx2018/site-web", TARGETS["W01"][1]
+    else:
+        require(target in TARGETS, "OWNING_TARGET")
+        expected, repository_id, _ = TARGETS[target]
     names = W01_NAMES if target == "W01" else frozenset((expected,))
     require(isinstance(metadata, dict) and type(metadata.get("id")) is int
             and metadata["id"] == repository_id and metadata.get("full_name") in names
