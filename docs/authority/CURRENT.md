@@ -42,6 +42,7 @@ Historical sandbox / request / trigger files are execution provenance, not Curre
 ## SYS03 controlled Pages execution adoption
 
 S03_PAGES_EXECUTION_ADOPTED=YES
+S03_WEB01_APP_HOURLY_CONTROL=ac6500c081b5f9e0764df6772452766e72873bc1
 
 Only effective after normal merge and independent verified main/Environment controls under
 [GOV-DOC #264](https://github.com/llhzx2018/gov-doc/blob/main/projects/current/P09_VF_UI/02_CURRENT.md#s03-controlled-pages-execution).
