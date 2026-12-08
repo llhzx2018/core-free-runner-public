@@ -113,12 +113,42 @@ def web01_inventory(q, files):
 
 
 def verify_web01_build_manifest(q, files, receipt, manifest):
-    require(receipt == web01_receipt(q), "WEB01_FORMAL_RECEIPT")
+    runtime_receipt = web01_receipt(q)
+    # The original pre-issue provenance cannot contain GitHub-assigned IDs.
+    # Admit only the exact owning schema and exact source/asset fields, never
+    # an arbitrary historical schema or a conflicting non-null identity.
+    original = {**runtime_receipt, "schema": "vf.web.formal-source/1",
+                "status": "formal-eligible-not-issued",
+                "repository": q["repository"], "pages_project": q["pages_project"],
+                "release_id": None, "asset_id": None,
+                "publisher_action": "INDEPENDENT_EXACT_OWNER_GO_REQUIRED"}
+    require(receipt == runtime_receipt or receipt == original, "WEB01_FORMAL_RECEIPT")
     expected = {"schema":"vf.web.candidate-public/1","site_id":q["site_id"],
                 "version":q["version"],"status":"candidate","file_count":len(files),
                 "bytes":int(q["bytes"]),"sha256":q["sha256"],
                 "files":{n:{"bytes":len(data),"sha256":digest(data)} for n,data in sorted(files.items())}}
     require(manifest == expected, "WEB01_ORIGINAL_BUILD_MANIFEST")
+    return runtime_receipt
+
+
+def verify_web01_original_sidecars(q, files, private):
+    """Check immutable four-file package; derive a separate runtime receipt.
+    Caller must first verify live Release/Tag/commit/merged PR and remote bytes.
+    This helper grants no authority and never changes issued asset bytes.
+    """
+    private = Path(private)
+    name = web01_site_binding(q["target"], q["version"])["asset_name"]
+    names = {name, "site-manifest.json", "RELEASE_PROVENANCE.json"}
+    require({p.name for p in private.iterdir()} == names | {"SHA256SUMS"},
+            "WEB01_ORIGINAL_PACKAGE_INVENTORY")
+    require(all((private / n).is_file() and not (private / n).is_symlink()
+                for n in names | {"SHA256SUMS"}), "WEB01_ORIGINAL_PACKAGE_FILE")
+    sums = (private / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    expected = {digest((private / n).read_bytes()) + "  " + n for n in names}
+    require(len(sums) == len(names) and set(sums) == expected, "WEB01_ORIGINAL_CHECKSUMS")
+    return verify_web01_build_manifest(q, files,
+        json.loads((private / "RELEASE_PROVENANCE.json").read_text()),
+        json.loads((private / "site-manifest.json").read_text()))
 
 
 def allowed_path(target, name):

@@ -139,7 +139,33 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
             manifest={"schema":"vf.web.candidate-public/1","site_id":"app","version":q["version"],
                       "status":"candidate","file_count":len(files),"bytes":int(q["bytes"]),"sha256":q["sha256"],
                       "files":{n:{"bytes":len(data),"sha256":digest(data)} for n,data in files.items()}}
-            verify_web01_build_manifest(q,files,receipt,manifest)
+            self.assertEqual(verify_web01_build_manifest(q,files,receipt,manifest),receipt)
+            provenance={**receipt,"schema":"vf.web.formal-source/1",
+                        "status":"formal-eligible-not-issued","repository":q["repository"],
+                        "pages_project":q["pages_project"],"release_id":None,"asset_id":None,
+                        "publisher_action":"INDEPENDENT_EXACT_OWNER_GO_REQUIRED"}
+            self.assertEqual(verify_web01_build_manifest(q,files,provenance,manifest),receipt)
+            for key,wrong in (("release_id",123),("asset_id",456),("source","d"*40),
+                              ("tree","d"*40),("repository","other/site-web"),
+                              ("pages_project","vf-dev"),("site_id","dev"),
+                              ("asset_sha256","d"*64),("publisher_action","APPROVED"),
+                              ("schema","unknown"),("status","issued")):
+                with self.subTest(key=key),self.assertRaises(ValueError):
+                    verify_web01_build_manifest(q,files,{**provenance,key:wrong},manifest)
+            with self.assertRaises(ValueError):
+                verify_web01_build_manifest(q,files,{**provenance,"extra":True},manifest)
+            from scripts.pages_release_admission import verify_web01_original_sidecars
+            package=root/"original";package.mkdir()
+            name=q["asset_name"]
+            (package/name).write_bytes(archive.read_bytes())
+            (package/"site-manifest.json").write_text(json.dumps(manifest))
+            (package/"RELEASE_PROVENANCE.json").write_text(json.dumps(provenance))
+            names=[name,"site-manifest.json","RELEASE_PROVENANCE.json"]
+            original_sums="".join(digest((package/n).read_bytes())+"  "+n+"\n" for n in names)
+            (package/"SHA256SUMS").write_text(original_sums)
+            self.assertEqual(verify_web01_original_sidecars(q,files,package),receipt)
+            (package/"SHA256SUMS").write_text(original_sums+original_sums.splitlines()[0]+"\n")
+            with self.assertRaises(ValueError): verify_web01_original_sidecars(q,files,package)
             with self.assertRaises(ValueError): verify_web01_build_manifest(q,files,{**receipt,"site_id":"dev"},manifest)
             with self.assertRaises(ValueError): verify_web01_build_manifest(q,files,receipt,{**manifest,"file_count":1})
             stage=root/"static";stage.mkdir()
