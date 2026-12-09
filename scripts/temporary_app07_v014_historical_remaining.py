@@ -1,4 +1,4 @@
-"""Read-only preactivation proof: exact issued clients, exact existing historical bridge."""
+"""Read-only preactivation proof: only the remaining issued v0.1.2 -> v0.1.3 hop."""
 import base64
 import hashlib
 import json
