@@ -137,3 +137,151 @@ jobs:
           rm -rf -- transient-private-source
           test ! -e transient-private-source
           echo 'TRANSIENT_PRIVATE_CHECKOUT_CLEANUP=PASS'
+
+  web01-dev015-owner-publisher:
+    # Existing Publisher, exact Owner comment only; PR/push/schedule cannot issue.
+    if: >-
+      github.repository == 'llhzx2018/system-runner-public' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'issue_comment' &&
+      github.run_attempt == 1 &&
+      github.actor_id == 211045687 &&
+      github.triggering_actor == 'llhzx2018' &&
+      github.event.sender.id == 211045687 &&
+      github.event.issue.number == 4930 &&
+      github.event.issue.pull_request &&
+      github.event.comment.user.id == 211045687 &&
+      startsWith(github.event.comment.body, 'VF-WEB01-DEV-V015-RELEASE ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PRODUCT: llhzx2018/site-web
+      SOURCE: 16bdcd827971e436c987263751005e89908318a9
+      TREE: 687ea0477c41aa58f44559ff0595c476d0529478
+      HOLD: 1f97aae46b2c7f8176389875f08b65bd0cb1e3fb
+      ZIP_SHA: be9811b4c111c8306834f80f80318b861021501e2958c35c836ef04ea00a4078
+      TAG: dev-v0.1.5
+      PACKAGE: vf-dev-site-dev-v0.1.5.zip
+    steps:
+      - name: Exact fresh Owner GO, read-only private original staging and 157-file verification
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$PRODUCT" --jq '[.id,.private,.full_name]|map(tostring)|join(":")')" = '1482052934:true:llhzx2018/site-web'
+          gh api "repos/$PRODUCT/git/commits/$SOURCE" > "$RUNNER_TEMP/web015-source.json"
+          gh api "repos/$PRODUCT/git/commits/$HOLD" > "$RUNNER_TEMP/web015-hold.json"
+          gh api "repos/$PRODUCT/compare/$SOURCE...$HOLD" > "$RUNNER_TEMP/web015-compare.json"
+          gh api "repos/$PRODUCT/pulls/47" > "$RUNNER_TEMP/web015-pr47.json"
+          python3 -B - <<'PY'
+          import datetime,json,os
+          from pathlib import Path
+          expected=("VF-WEB01-DEV-V015-RELEASE TAG=dev-v0.1.5 SOURCE=16bdcd827971e436c987263751005e89908318a9 "
+          "TREE=687ea0477c41aa58f44559ff0595c476d0529478 HOLD=1f97aae46b2c7f8176389875f08b65bd0cb1e3fb "
+          "BYTES=1347492 SHA256=be9811b4c111c8306834f80f80318b861021501e2958c35c836ef04ea00a4078 PR=47")
+          event=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          comment=event['comment']
+          assert comment['user']['id']==211045687 and comment['user']['login']=='llhzx2018'
+          assert comment['created_at']==comment['updated_at'] and comment['body']==expected
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(comment['created_at'].replace('Z','+00:00'))).total_seconds()
+          assert 0<=age<=3600
+          root=Path(os.environ['RUNNER_TEMP'])
+          load=lambda f:json.loads((root/f).read_text())
+          s=load('web015-source.json'); h=load('web015-hold.json'); d=load('web015-compare.json'); p=load('web015-pr47.json')
+          assert s['sha']==os.environ['SOURCE'] and s['tree']['sha']==os.environ['TREE']
+          assert h['sha']==os.environ['HOLD'] and [x['sha'] for x in h['parents']]==[os.environ['SOURCE']]
+          assert p['merged'] is True and p['merge_commit_sha']==os.environ['SOURCE']
+          names={'WEB01_DEV_015_ORIGINALS/'+n for n in ('vf-dev-site-dev-v0.1.5.zip','RELEASE_PROVENANCE.json','site-manifest.json','SHA256SUMS')}
+          assert d['ahead_by']==d['total_commits']==1 and d['behind_by']==0
+          assert {f['filename'] for f in d['files']}==names and all(f['status']=='added' for f in d['files'])
+          print('WEB01_DEV015_PUBLIC_PUBLISHER_OWNER_SOURCE_HOLD=PASS')
+          PY
+          work="$(mktemp -d "$RUNNER_TEMP/web015-original.XXXXXX")"
+          echo "WEB015_ORIGINAL=$work" >> "$GITHUB_ENV"
+          for n in "$PACKAGE" RELEASE_PROVENANCE.json site-manifest.json SHA256SUMS; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$PRODUCT/contents/WEB01_DEV_015_ORIGINALS/$n?ref=$HOLD" > "$work/$n"
+            test -s "$work/$n"
+          done
+          test "$(stat -c %s "$work/$PACKAGE")" = 1347492
+          echo "$ZIP_SHA  $work/$PACKAGE" | sha256sum -c -
+          (cd "$work" && sha256sum -c SHA256SUMS)
+          python3 -B - "$work" <<'PY'
+          import json,hashlib,os,stat,sys
+          from zipfile import ZipFile
+          from pathlib import Path
+          root=Path(sys.argv[1]); zpath=root/os.environ['PACKAGE']
+          p=json.loads((root/'RELEASE_PROVENANCE.json').read_text())
+          m=json.loads((root/'site-manifest.json').read_text())
+          assert p['repository_id']==1482052934 and p['source']==os.environ['SOURCE'] and p['tree']==os.environ['TREE']
+          assert p['status']=='formal-eligible-not-issued' and p['site_id']=='dev' and p['tag']==os.environ['TAG'] and p['pages_project']=='vf-dev'
+          assert p['release_id'] is None and p['asset_id'] is None
+          assert p['asset_bytes']==zpath.stat().st_size==1347492 and p['asset_sha256']==os.environ['ZIP_SHA']
+          assert m['file_count']==157 and m['bytes']==1347492 and m['sha256']==os.environ['ZIP_SHA']
+          with ZipFile(zpath) as z:
+            assert len(z.infolist())==157 and z.testzip() is None
+            entries={}
+            for i in z.infolist():
+              n=i.filename
+              assert not i.is_dir() and not i.flag_bits & 1 and not stat.S_ISLNK(i.external_attr>>16)
+              assert not n.startswith('/') and '..' not in n.split('/')
+              assert n in {'index.html','robots.txt','_headers','release.json'} or n.startswith('assets/')
+              data=z.read(n)
+              entries[n]={'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+            assert entries==m['files']
+            rel=json.loads(z.read('release.json'))
+            assert rel['site_id']=='dev' and rel['version']=='0.1.5' and rel['status']=='formal-eligible'
+          assert {n.name for n in root.iterdir()}=={os.environ['PACKAGE'],'RELEASE_PROVENANCE.json','site-manifest.json','SHA256SUMS'}
+          print('WEB01_DEV015_PUBLIC_PUBLISHER_ORIGINAL_157_FILES=PASS')
+          PY
+      - name: Issue exact four assets with existing Publisher Write role, then full remote readback
+        env:
+          GH_TOKEN: ${{ secrets.VF_RELEASE_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$PRODUCT" --jq '[.id,.private,.full_name]|map(tostring)|join(":")')" = '1482052934:true:llhzx2018/site-web'
+          test "$(gh api "repos/$PRODUCT" --jq '.permissions.push')" = true
+          if gh api "repos/$PRODUCT/git/ref/tags/$TAG" >/dev/null 2>&1; then echo WEB01_DEV015_DUPLICATE_TAG_DENIED; exit 1; fi
+          if gh release view "$TAG" -R "$PRODUCT" >/dev/null 2>&1; then echo WEB01_DEV015_DUPLICATE_RELEASE_DENIED; exit 1; fi
+          cd "$WEB015_ORIGINAL"
+          gh release create "$TAG" -R "$PRODUCT" --target "$SOURCE" --draft --title "VF Dev v0.1.5" --notes "Owner-approved Private exact-source 157-file site. Production requires separate GO; App and hourly unchanged." "$PACKAGE" RELEASE_PROVENANCE.json site-manifest.json SHA256SUMS
+          mkdir -m 700 "$RUNNER_TEMP/web015-draft"
+          gh release download "$TAG" -R "$PRODUCT" -D "$RUNNER_TEMP/web015-draft"
+          for f in "$PACKAGE" RELEASE_PROVENANCE.json site-manifest.json SHA256SUMS; do cmp "$f" "$RUNNER_TEMP/web015-draft/$f"; done
+          gh release edit "$TAG" -R "$PRODUCT" --draft=false
+          mkdir -m 700 "$RUNNER_TEMP/web015-issued"
+          gh release download "$TAG" -R "$PRODUCT" -D "$RUNNER_TEMP/web015-issued"
+          gh api "repos/$PRODUCT/releases/tags/$TAG" > "$RUNNER_TEMP/web015-final-release.json"
+          gh api "repos/$PRODUCT/git/ref/tags/$TAG" > "$RUNNER_TEMP/web015-final-tag.json"
+          python3 -B - <<'PY'
+          import os,json,hashlib
+          from pathlib import Path
+          t=Path(os.environ['RUNNER_TEMP'])
+          r=json.loads((t/'web015-final-release.json').read_text())
+          tag=json.loads((t/'web015-final-tag.json').read_text())
+          assert r['tag_name']==os.environ['TAG'] and not r['draft'] and not r['prerelease']
+          assert tag['object']['type']=='commit' and tag['object']['sha']==os.environ['SOURCE']
+          names={os.environ['PACKAGE'],'RELEASE_PROVENANCE.json','site-manifest.json','SHA256SUMS'}
+          assert {x['name'] for x in r['assets']}==names
+          for x in r['assets']:
+            old=Path(os.environ['WEB015_ORIGINAL'])/x['name']; new=t/'web015-issued'/x['name']
+            assert old.read_bytes()==new.read_bytes()
+            digest=hashlib.sha256(old.read_bytes()).hexdigest()
+            assert x['state']=='uploaded' and x['size']==old.stat().st_size and x['digest']=='sha256:'+digest
+            print('WEB01_DEV015_REMOTE_ASSET=PASS;NAME='+x['name']+';ID='+str(x['id'])+';BYTES='+str(x['size'])+';SHA256='+digest)
+          print('WEB01_DEV015_FORMAL_RELEASE_REMOTE_PASS;ID='+str(r['id'])+';TAG_SOURCE='+tag['object']['sha'])
+          PY
+      - name: Erase all transient Private package bytes and metadata
+        if: always()
+        run: |
+          set +x
+          rm -rf -- "${WEB015_ORIGINAL:-$RUNNER_TEMP/web015-absent}" "$RUNNER_TEMP/web015-draft" "$RUNNER_TEMP/web015-issued"
+          rm -f -- "$RUNNER_TEMP/web015-source.json" "$RUNNER_TEMP/web015-hold.json" "$RUNNER_TEMP/web015-compare.json" "$RUNNER_TEMP/web015-pr47.json" "$RUNNER_TEMP/web015-final-release.json" "$RUNNER_TEMP/web015-final-tag.json"
+          echo WEB01_DEV015_PUBLIC_PUBLISHER_PRIVATE_CLEANUP=PASS
