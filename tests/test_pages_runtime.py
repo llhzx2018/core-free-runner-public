@@ -8,6 +8,30 @@ from scripts.check_pages_preflight import inspect_workflow
 
 
 class PagesRuntimeTest(unittest.TestCase):
+    def test_hourly_output_names_and_existing_denials(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from scripts.pages_runtime import put_output
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                put_output("target", "W01_APP")
+                put_output("project_sha256", "a" * 64)
+                put_output("sha256", "b" * 64)
+                expected = "target=W01_APP\nproject_sha256=" + "a" * 64 + "\nsha256=" + "b" * 64 + "\n"
+                self.assertEqual(output.read_text(), expected)
+                for key, value in (("other1", "x"), ("sha256_extra", "x"),
+                                   ("SHA256", "x"), ("bad-key", "x"),
+                                   ("bad=key", "x"), ("bad\nkey", "x"),
+                                   ("", "x"), ("sha256", "x\ninjected=y"),
+                                   ("project_sha256", "x\ninjected=y"),
+                                   ("target", "x\ninjected=y")):
+                    with self.subTest(key=key, value=value):
+                        with self.assertRaisesRegex(ValueError, "OUTPUT_SHAPE"):
+                            put_output(key, value)
+                        self.assertEqual(output.read_text(), expected)
+
     def test_d01_module_import_is_not_cli_and_inventory_is_checked(self):
         import tempfile
         from scripts.pages_runtime import verify_d01_public_files

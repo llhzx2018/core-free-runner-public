@@ -79,7 +79,9 @@ def text_file(repo, path, ref):
 
 
 def put_output(key, value):
-    require(re.fullmatch(r"[a-z_]+", key) and "\n" not in str(value), "OUTPUT_SHAPE")
+    # The hourly contract has exactly two digit-bearing output names.
+    require((re.fullmatch(r"[a-z_]+", key) or key in ("project_sha256", "sha256"))
+            and "\n" not in str(value), "OUTPUT_SHAPE")
     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
         stream.write(key + "=" + str(value) + "\n")
 
