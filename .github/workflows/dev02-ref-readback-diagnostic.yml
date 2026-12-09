@@ -1,0 +1,86 @@
+name: DEV02 original fixture ref diagnostic (read only)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['.github/workflows/dev02-ref-readback-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    if: >-
+      github.repository == 'llhzx2018/system-runner-public' &&
+      github.actor == 'llhzx2018' &&
+      github.triggering_actor == 'llhzx2018' &&
+      github.event.pull_request.user.login == 'llhzx2018' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.head_ref == 'temporary/dev02-ref-readback-diagnostic-818712c4' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare original Publisher git and REST observations without writes
+        env:
+          GH_TOKEN: ${{ secrets.VF_RELEASE_WRITE_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          python3 -B - <<'PY'
+          import os, subprocess, tempfile, urllib.request, urllib.error, json
+          from pathlib import Path
+          R='llhzx2018/system-runner-private'
+          BASE='a1c207015ebfb7a21f4047ad625d663b31951770'
+          BR='temporary/d02-fixture-818712c4-source'
+          pairs=[('4b4fe1ac7b26ec6e392b74a8d79238171be0d6b5','4d614b70c1c2e5a74b91d198157cf0c63af964b2'),('9dcbc901fbc45e1bec31772fa01682eedbac914a','411c753a20b0c2a18c7584e3d8b8a7f1e63fe254')]
+          token=os.environ['GH_TOKEN']
+          assert token
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path,label):
+              req=urllib.request.Request('https://api.github.com'+path,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},method='GET')
+              try:
+                  with opener.open(req,timeout=20) as r:
+                      print(label+'_HTTP='+str(r.status),flush=True)
+                      return r.status,json.load(r)
+              except urllib.error.HTTPError as e:
+                  print(label+'_HTTP='+str(e.code),flush=True);return e.code,None
+          code,repo=get('/repos/'+R,'CANONICAL')
+          assert code==200 and repo['id']==1334919371 and repo['private'] and repo['default_branch']=='main'
+          for i,(sha,tree) in enumerate(pairs):
+              status,obj=get('/repos/'+R+'/git/commits/'+sha,'GENERATION_'+str(i+1))
+              assert status==200 and obj['sha']==sha and obj['tree']['sha']==tree
+              print('GENERATION_'+str(i+1)+'_TREE=PASS')
+          status,old=get('/repos/'+R+'/git/ref/heads/'+BR,'ORIGINAL_BRANCH')
+          status2,refs=get('/repos/'+R+'/git/matching-refs/heads/'+BR,'ORIGINAL_MATCHING_REFS')
+          status3,control=get('/repos/'+R+'/git/ref/heads/test/p07-system-care-rc7-field-20260907','EXISTING_NESTED_REF_CONTROL')
+          assert status3==200 and control['ref']=='refs/heads/test/p07-system-care-rc7-field-20260907'
+          print('NESTED_REF_ROUTING_CONTROL=PASS')
+          with tempfile.TemporaryDirectory(prefix='d02-readback-') as root:
+              subprocess.run(['git','init','-q',root],check=True,capture_output=True)
+              prefix=['git','-C',root,'-c','credential.helper=','-c','credential.helper=!gh auth git-credential']
+              for regex,label in [('^url\\..*\\.(insteadof|pushinsteadof)$','URL_REWRITE'),('^http\\..*extraheader$','EXTRAHEADER'),('^includeif\\..*\\.path$','CONDITIONAL_INCLUDE')]:
+                  cfg=subprocess.run(prefix+['config','--get-regexp',regex],capture_output=True)
+                  assert cfg.returncode in (0,1)
+                  print('EFFECTIVE_'+label+'_COUNT='+str(len(cfg.stdout.splitlines())))
+              url='https://github.com/'+R+'.git'
+              dest=subprocess.run(prefix+['ls-remote','--get-url',url],capture_output=True,text=True)
+              assert dest.returncode==0
+              assert dest.stdout.strip()==url
+              print('GIT_EFFECTIVE_TARGET=PASS')
+              for ref,label in [('refs/heads/main','MAIN'),('refs/heads/'+BR,'ORIGINAL'),('refs/heads/test/p07-system-care-rc7-field-20260907','NESTED_CONTROL')]:
+                  run=subprocess.run(prefix+['ls-remote','--exit-code',url,ref],capture_output=True,text=True,timeout=25)
+                  print('GIT_'+label+'_EXIT='+str(run.returncode))
+                  if run.returncode==0:
+                      rows=run.stdout.strip().splitlines()
+                      assert len(rows)==1
+                      sha,name=rows[0].split('\t')
+                      assert name==ref and len(sha)==40 and all(c in '0123456789abcdef' for c in sha)
+                      print('GIT_'+label+'_REF_SHA='+sha)
+                      if label=='MAIN':assert sha==BASE
+                      if label=='NESTED_CONTROL':assert sha==control['object']['sha']
+              print('GIT_READBACK_DIAGNOSTIC_COMPLETE')
+          print('PROVIDER_WRITES=0')
+          PY
