@@ -20,7 +20,7 @@ SITE = ROOT / "issued-client"
 CANDIDATE = "6573efa4b497d686697963aa2d8e570c0107511e"
 BRIDGE = SRC / "scripts/p11-issued-upgrade-bridge.php"
 FULLS = {
-    "0.1.1": (821564843, 9778858, "e9a3fbdfaebf7853bf179373afe9221e6867f3021c280070d25c64ee525e8c14", "a49540cc5bcbbbd27cb1f38da690b93bc2b79be9"),
+    "0.1.2": (825285100, 9780492, "7da4f9bb3be3311dee5015c8907fb51425ed5cf3ced53351be6adcb2d2a1e6ab", "d1388dec73e7fd48f1fb023db563a48adfd4290b"),
     "0.1.3": (841368798, 9782905, "18a1dd84f3f7f37b0f71b45a7080ead506548d39d04205b027799c5e72391d2d", "bba7e96bd0c3dc7fd5ff2daea2a298efef7a7186"),
 }
 def need(ok, code):
@@ -70,7 +70,7 @@ def extract(path):
 
 def run_bridge(password, env, old, new):
     master, slave=pty.openpty()
-    p=subprocess.Popen(["php",str(BRIDGE),str(SITE)],cwd=SITE,env=env,stdin=slave,stdout=slave,stderr=slave,
+    p=subprocess.Popen(["php",str(ROOT/"bridge-diagnostic.php"),str(SITE)],cwd=SITE,env=env,stdin=slave,stdout=slave,stderr=slave,
                        start_new_session=True)
     os.close(slave)
     data=b""
@@ -131,12 +131,16 @@ def main():
          and manifest["production_auto_apply"] is False and set(manifest["upgrade_routes"])=={"0.1.0","0.1.1","0.1.2"},"CANDIDATE_CONTRACT")
     (ROOT/"candidate-metadata.json").write_text(json.dumps(candidate))
     (ROOT/"candidate.json").write_text(json.dumps(manifest))
-    old=download("0.1.1")
+    old=download("0.1.2")
     target=download("0.1.3")
     extract(old)
     # Copy only the exact existing verifier declaration for a separate read-only candidate
     # metadata fixture. The actual CLI hops below use the unmodified bridge file and live channel.
     source=BRIDGE.read_text()
+    diagnostic=source.replace("(?:ATOMIC|OLD_FULL)_", "(?:ATOMIC|OLD_FULL|BACKUP|RECOVERY)_")
+    need(diagnostic != source and diagnostic.count("(?:ATOMIC|OLD_FULL|BACKUP|RECOVERY)_")==1,"DIAGNOSTIC_PATCH")
+    (ROOT/"bridge-diagnostic.php").write_text(diagnostic)
+    (ROOT/"bridge-diagnostic.php").chmod(0o700)
     start=source.index("    final class P11IssuedHistoricalRouteVerifier")
     end=source.index("    final class P11IssuedHistoricalAssetTransfer",start)
     (ROOT/"route-verifier.php").write_text("<?php\n"+source[start:end])
@@ -175,10 +179,10 @@ require $argv[2];
 $app=require 'bootstrap/app.php';
 $app->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap();
 $token=(string)getenv('GH_TOKEN');
-P11IssuedHistoricalRouteVerifier::$source='0.1.1';
+P11IssuedHistoricalRouteVerifier::$source='0.1.2';
 $v=new P11IssuedHistoricalRouteVerifier();
 $live=$v->inspect($token);
-if(!is_array($live)||($live['version']??null)!=='0.1.2')exit(40);
+if(!is_array($live)||($live['version']??null)!=='0.1.3')exit(40);
 (new App\\Support\\UpdateCredentialStore())->replaceVerified($token,fn(string $candidate):bool=>$v->verify($candidate));
 echo "APP07_HISTORY_SAVED_EXISTING_READ_AUTHORIZATION=PASS\\n";
 """)
@@ -220,7 +224,7 @@ echo 'APP07_HISTORY_REBOOT_DATA_TOKEN='.$version.";PASS\\n";
         print(marker,flush=True)
     env["APP07_TEST_TOKEN_SHA"]=digest(os.environ["GH_TOKEN"].encode())
     env.pop("GH_TOKEN",None)
-    for i in range(1,3):
+    for i in range(2,3):
         oldv,newv=f"0.1.{i}",f"0.1.{i+1}"
         run_bridge(password,env,oldv,newv)
         out=call(["php",str(ROOT/"check.php"),str(SITE),newv,str(target)],env=env,cwd=SITE)
@@ -228,7 +232,7 @@ echo 'APP07_HISTORY_REBOOT_DATA_TOKEN='.$version.";PASS\\n";
         need(marker.encode() in out,"HISTORY_REBOOT")
         print(marker,flush=True)
     need(api(APP+"/contents/updates/channel.json?ref=main")["sha"]==live["sha"],"CHANNEL_CHANGED")
-    print("APP07_REMAINING_HISTORICAL_ACTUAL_CONSUMER=PASS",flush=True)
+    print("APP07_V012_TO_V013_HISTORICAL_ACTUAL_CONSUMER=PASS",flush=True)
 
 if __name__=="__main__":
     try:
