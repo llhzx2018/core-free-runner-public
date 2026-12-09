@@ -34,6 +34,8 @@ try{
      if(await page.locator('.vf-curated-site').getAttribute('data-vf-theme')!==theme)
        await page.locator('.vf-theme-trigger').click()
      if(await page.locator('.vf-curated-site').getAttribute('data-vf-theme')!==theme)throw Error('THEME_UNSTABLE')
+     await page.evaluate(()=>window.scrollTo({top:0,behavior:'instant'}))
+     await page.waitForTimeout(80)
      const structure=await page.evaluate(view=>{
       const header=document.querySelector('.vf-site-header').getBoundingClientRect()
       const workspace=document.querySelector('.engineering-center').getBoundingClientRect()
