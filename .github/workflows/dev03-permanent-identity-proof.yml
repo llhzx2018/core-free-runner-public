@@ -1,4 +1,4 @@
-name: DEV03 v011 packaging delta gate
+name: DEV03 v011 exact main original packages
 on:
   pull_request:
     types: [opened]
@@ -20,7 +20,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'temporary/dev03-permanent-identity-proof-20261209' &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.title == 'TEMP: DEV03 v011 packaging delta gate' &&
+      github.event.pull_request.title == 'TEMP: DEV03 v011 exact main original packages' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -29,23 +29,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: llhzx2018/dev-wordpress
-          ref: e688eb48e176fd08c89bc9c7d67155ede1ad729e
+          ref: fd7825ce577b00832c22bc391679a7d9bafa2774
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
           persist-credentials: false
           fetch-depth: 0
           path: private-dev03
-      - name: Exact GOV01 current checkers
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: llhzx2018/gov-doc
-          ref: 0adb2870fc598ddf39464720b40930766cd8fe98
-          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
-          persist-credentials: false
-          path: private-gov
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify only new packaging delta and source identity
+      - name: Build once on exact accepted main, without credentials
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -53,28 +45,120 @@ jobs:
           umask 077
           export PYTHONDONTWRITEBYTECODE=1
           cd private-dev03
-          test "$(git rev-parse HEAD)" = e688eb48e176fd08c89bc9c7d67155ede1ad729e
+          test "$(git rev-parse HEAD)" = fd7825ce577b00832c22bc391679a7d9bafa2774
           test "$(git rev-parse HEAD^{tree})" = d29dc4bb1f3213ee8028b85b793b1dd52ce8cd96
           test "$(cat VERSION)" = 0.1.1
+          git diff --exit-code 4f58f54d16f9b21fd7a1d7aeab63d6e609fe43ca HEAD -- starters modules tooling/materialize.py tooling/select_module.py >/dev/null
+          echo DEV03_RUNTIME_TESTED_SOURCE_CONTENT_REUSED=PASS
+          python3 -B tooling/package.py --source-sha fd7825ce577b00832c22bc391679a7d9bafa2774 --tree-sha d29dc4bb1f3213ee8028b85b793b1dd52ce8cd96 --output "$RUNNER_TEMP/dev03-v011-originals" > "$RUNNER_TEMP/dev03-v011-build.log"
+          (cd "$RUNNER_TEMP/dev03-v011-originals"; sha256sum --check SHA256SUMS)
           python3 -B - <<'PY'
-          import subprocess
-          expected={'README.md','VERSION','docs/AI_DEVELOPER_GUIDE.md','docs/assets/ASSET_CATALOG.json','docs/assets/CATALOG.md','tests/test_package.py','tooling/package.py'}
-          paths=set(subprocess.check_output(['git','diff','--name-only','4f58f54d16f9b21fd7a1d7aeab63d6e609fe43ca','HEAD'],text=True).splitlines())
-          assert paths==expected
-          print('DEV03_ACCEPTED_RUNTIME_TREE_DELTA_PACKAGING_ONLY=PASS')
+          import hashlib,json,os,pathlib,stat,zipfile
+          root=pathlib.Path.cwd()
+          temp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          dist=temp/'dev03-v011-originals'
+          expected={'vf-demo-alpha-v0.1.1.zip','vf-demo-beta-v0.1.1.zip','vf-demo-theme-v0.1.1.zip','vf-dev03-starters-v0.1.1.zip','vf-dev03-modules-v0.1.1.zip','RELEASE_PROVENANCE.json','SHA256SUMS'}
+          assert {p.name for p in dist.iterdir()}==expected
+          manifest=json.loads((dist/'RELEASE_PROVENANCE.json').read_bytes())
+          assert manifest['schema']=='vf.dev03.artifact-manifest/1' and manifest['version']=='0.1.1'
+          assert manifest['source_sha']=='fd7825ce577b00832c22bc391679a7d9bafa2774' and manifest['tree_sha']=='d29dc4bb1f3213ee8028b85b793b1dd52ce8cd96'
+          assert len(manifest['assets'])==5 and {a['filename'] for a in manifest['assets']}=={x for x in expected if x.endswith('.zip')}
+          vendor={'RepositoryIdentity.php':'07a30f845a70a53c1b1e9b19827f925392b6c542','GitHubClient.php':'d68c767338417ab17e7868aba6f8d3f288ed11f7'}
+          raw={}
+          for name,sha in vendor.items():
+              data=(root/'modules'/'sys02-vendor'/name).read_bytes()
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha
+              raw[name]=data
+          for a in manifest['assets']:
+              p=dist/a['filename']; data=p.read_bytes()
+              assert len(data)==a['bytes'] and hashlib.sha256(data).hexdigest()==a['sha256']
+              with zipfile.ZipFile(p) as z:
+                  assert z.testzip() is None
+                  names=z.namelist(); assert len(names)==len(set(names))
+                  assert all(not n.startswith('/') and '\\' not in n and all(t not in ('','..','.') for t in n.split('/')) for n in names)
+                  assert all(stat.S_IFMT(i.external_attr>>16)!=stat.S_IFLNK for i in z.infolist())
+                  if a['filename'].startswith('vf-dev03-'):
+                      prefix=a['filename'][:-4]+'/'
+                      assert all(n.startswith(prefix) for n in names)
+                      assert z.read(prefix+'VERSION').strip()==b'0.1.1'
+                      for name,data in raw.items(): assert z.read(prefix+'modules/sys02-vendor/'+name)==data
+                  else:
+                      slug=a['filename'].removesuffix('-v0.1.1.zip')
+                      assert all(n.startswith(slug+'/') for n in names)
+                      is_theme=slug=='vf-demo-theme'
+                      entry='style.css' if is_theme else slug+'.php'
+                      header=z.read(slug+'/'+entry)
+                      assert b'Version: 0.1.1' in header and ('Update URI: https://updates.invalid/'+slug).encode() in header
+                      if slug!='vf-demo-beta':
+                          ns={'vf-demo-alpha':r'VfDemoAlpha\Consumer_vf_demo_alpha','vf-demo-theme':r'VfDemoTheme\Consumer_vf_demo_theme'}[slug]
+                          folder='inc/modules/' if is_theme else 'includes/modules/'
+                          for name,data in raw.items():
+                              assert z.read(slug+'/'+folder+name)==data.replace(b'namespace CoreUpdates;',('namespace '+ns+';').encode(),1)
+                      else:
+                          assert not any(n.endswith('/GitHubClient.php') for n in names)
+          receipt={'version':'0.1.1','source':manifest['source_sha'],'tree':manifest['tree_sha'],'run':int(os.environ['GITHUB_RUN_ID']),'files':[]}
+          for name in sorted(expected):
+              p=dist/name; data=p.read_bytes()
+              row={'path':name,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+              receipt['files'].append(row)
+              print('DEV03_ORIGINAL_FILE='+name+';BYTES='+str(row['bytes'])+';SHA256='+row['sha256'])
+          bundle=temp/'dev03-v011-originals.zip'
+          with zipfile.ZipFile(bundle,'x',zipfile.ZIP_DEFLATED) as z:
+              for name in sorted(expected): z.writestr(name,(dist/name).read_bytes())
+              z.writestr('HANDOFF.json',json.dumps(receipt,sort_keys=True))
+          data=bundle.read_bytes()
+          print('DEV03_EXACT_MAIN_FIVE_ZIP_TWO_MANIFESTS=PASS')
+          print('DEV03_PRIVATE_BUNDLE_BYTES='+str(len(data))+';SHA256='+hashlib.sha256(data).hexdigest())
           PY
-          python3 -B ../private-gov/governance/agent/code_architecture_lint.py --manifest docs/architecture/architecture.json --git-root . --base-sha 4f58f54d16f9b21fd7a1d7aeab63d6e609fe43ca --head-sha e688eb48e176fd08c89bc9c7d67155ede1ad729e
-          log="$RUNNER_TEMP/dev03-package-delta.log"
-          if ! python3 -B -m unittest discover -s tests -p test_package.py > "$log" 2>&1; then
-            grep -E '^(FAIL:|ERROR:|Ran [0-9]+ tests|FAILED)' "$log" || true
-            exit 1
-          fi
-          grep -E '^Ran [0-9]+ tests|^OK$' "$log"
-          echo DEV03_V011_PACKAGING_DELTA=PASS
-      - name: Always clean private source
+      - name: Encrypt original handoff using one-time receiver certificate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/dev03-v011-sealed"
+          cat > "$RUNNER_TEMP/dev03-v011-recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIERTCCAq2gAwIBAgIUJZS5vQ4cGgnF/oTGo19kuDdCFOcwDQYJKoZIhvcNAQEL
+          BQAwMjEwMC4GA1UEAwwnVkYtREVWMDMtdjAxMS1vbmUtdGltZS1vcmlnaW5hbC1o
+          YW5kb2ZmMB4XDTI2MTIwOTA3MjgzNloXDTI2MTIxMTA3MjgzNlowMjEwMC4GA1UE
+          AwwnVkYtREVWMDMtdjAxMS1vbmUtdGltZS1vcmlnaW5hbC1oYW5kb2ZmMIIBojAN
+          BgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEApnuQzcTbMOv866cJ13MW/QKutzeX
+          +5oivvHnChHdyP0TFHwQLNMoU8n8L6jFCWtMI94DbySfCrlkj+AP+uMkPhExAvaa
+          iWkjO2dPIlD5l/gNUvNa1xjbpe8AvxhlHlOX2azVWtmd8vGZDphpIOG0+u4TsJKH
+          NdgyBltCxpeeTJcEbT6T6c8HgcvBIT/jY6e73uZqP+nHA3+VxQYnyL8EzHZF1Zr2
+          TJsQKXX5rQfNKy1yhLiIu5c3BoSBZcaVZCbU+gKvZ0AMRIoN4kRKWoo9msrS02c0
+          iMrHVpmnj/1oHq5+azFZlc6GMDo+EIUSDM9sm0V2iyuW1x3Mg0OkSWS30oS7VLSx
+          SXQk2UeG0hhkE1KH74ucqO8Rdq81wOEA7T2P5PMWEL8IY6T4qbmM2xNUyjzN2Dcg
+          BLr0j+c95IdrGG7xrEe6vBfbmUNeTraMnNNHXHus48AzqQ5Oyx7awQhVhJoMXBs4
+          OKw7rb+T9SlA4b+ovdcU7Sggl7iiUeL5wn69AgMBAAGjUzBRMB0GA1UdDgQWBBTw
+          hBFSp6OvXYeHZpOYWf+kUkPx/TAfBgNVHSMEGDAWgBTwhBFSp6OvXYeHZpOYWf+k
+          UkPx/TAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQA72kGFU5zx
+          1GvOun869l1UejASSheHIbL5rdQKNO2rWeGCZDyX+0p5Q1JtypBOMGzjt79McyjZ
+          tBoKXjtCIpYhhITaMea6aRzEhhuwrsrCXNNbo+z97uF6mkP6zWGpbWemw6i/f1P6
+          80IvrFQccTqFTOuA0Li8yoXl/dCuy+S3aL04Br1MUxpYGq7vKrbdLkc5r0XfyFv6
+          ytg/bSgfZGp0wsfW7DvmU4fcfk0z8Y2q/jKaVJKoKzohu7WXrT/BMydJeMj4LgA1
+          QVKAFBK97hVpR5k+I1GIpaxF+3JDXMz4urN2pIsjBCkDB6GNpAI0Jvz0CKdDeDwT
+          ibpEKeqp6a9WHv3GudJg+/BNXQT0ftfAWs35iBuiRWEB1r4MPhqME0kwNEk6dAwO
+          AKye8U1TI2FTbxq/3zb0wurwP4J86g0sYu3lyP2HtRtWytKRlIDpeFgvxJLlMvvw
+          0YFWS6g4sLChfUl8vxcbHINZmQQgdVnq/MkeQwh4zNpBF2XH3RtyUDQ=
+          -----END CERTIFICATE-----
+          CERT
+          test "$(openssl x509 -in "$RUNNER_TEMP/dev03-v011-recipient.pem" -noout -fingerprint -sha256 | cut -d= -f2)" = "B7:19:33:95:8C:A2:21:4E:3F:C5:9C:B5:F0:1F:EA:A4:8C:29:69:7B:5E:F5:5E:D5:A7:8C:5E:AE:5A:92:07:B5"
+          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/dev03-v011-originals.zip" -out "$RUNNER_TEMP/dev03-v011-sealed/originals.cms" -outform DER "$RUNNER_TEMP/dev03-v011-recipient.pem"
+          (cd "$RUNNER_TEMP/dev03-v011-sealed"; sha256sum originals.cms > CIPHERTEXT.sha256)
+          echo DEV03_V011_ORIGINALS_SEALED=PASS
+      - name: Upload encrypted original handoff only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dev03-v011-exact-main-originals-sealed
+          path: ${{ runner.temp }}/dev03-v011-sealed/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Always clean temporary private source, originals and handoff
         if: always()
         shell: bash
         run: |
-          rm -rf -- private-dev03 private-gov "$RUNNER_TEMP/dev03-package-delta.log"
-          test ! -e private-dev03 && test ! -e private-gov
+          rm -rf -- private-dev03 "$RUNNER_TEMP/dev03-v011-originals" "$RUNNER_TEMP/dev03-v011-originals.zip" "$RUNNER_TEMP/dev03-v011-sealed" "$RUNNER_TEMP/dev03-v011-recipient.pem" "$RUNNER_TEMP/dev03-v011-build.log"
+          test ! -e private-dev03 && test ! -e "$RUNNER_TEMP/dev03-v011-originals"
           echo DEV03_TRANSIENT_PRIVATE_CLEANUP=PASS
