@@ -13,7 +13,7 @@ TAG="dev-v0.1.2"
 BASE="repos/"+REPO
 ORIG=Path(".private-web01-hold/WEB01_DEV_012_ORIGINALS").resolve()
 TMP=Path(os.environ["RUNNER_TEMP"])/"web01-dev012-publisher"
-NAMES={"vf-dev-site-dev-v0.1.2.zip":(1352364,"5478517d8f64aa655bcb22794cbd947ed784cd65a99d3405f436c165a2b9b5d9"),"site-manifest.json":(24777,"5273a19f1a4cb8df54e0b985b3ecde7918ccaeb0a906bf34b8474240295e4174"),"RELEASE_PROVENANCE.json":(617,"a54e54b6442ac42b61cc7c7b61f1242c42abc2c4135bb22c6b4bd01cee4abdbd"),"SHA256SUMS":(268,"22c25f58136a59a85cc44b982abec6d5ede9f6438803dcbba8e19ba50ec336ee")}
+NAMES={"vf-dev-site-dev-v0.1.2.zip":(1352364,"5478517d8f64aa655bcb22794cbd947ed784cd65a99d3405f436c165a2b9b5d9"),"site-manifest.json":(24777,"5273a19f1a4cb8df54e0b985b3ecde7918ccaeb0a906bf34b8474240295e4174"),"RELEASE_PROVENANCE.json":(617,"84dcd17c29060c1f3d8eb2175b4e07c2dd0c126ecb8db291754a4a88007158f8"),"SHA256SUMS":(268,"22c25f58136a59a85cc44b982abec6d5ede9f6438803dcbba8e19ba50ec336ee")}
 ZIP="vf-dev-site-dev-v0.1.2.zip"
 def req(ok,code):
     if not ok: raise ValueError(code)
@@ -41,7 +41,7 @@ def identities():
     req(pr["merged"] is True and pr["merge_commit_sha"]==SOURCE and pr["base"]["repo"]["id"]==1482052934 and pr["base"]["ref"]=="main","MERGED_PR")
     return repo,commit,pr
 def q(rel="1",asset="2"):
-    return {**web01_site_binding("W01_DEV","0.1.2"),"target":"W01_DEV","version":"0.1.2","source":SOURCE,"tree":TREE,"release":str(rel),"asset":str(asset),"pr":"42,"bytes":"1352364","sha256":NAMES[ZIP][1]}
+    return {**web01_site_binding("W01_DEV","0.1.2"),"target":"W01_DEV","version":"0.1.2","source":SOURCE,"tree":TREE,"release":str(rel),"asset":str(asset),"pr":"42","bytes":"1352364","sha256":NAMES[ZIP][1]}
 def original():
     def git(*a):return cmd(["git","-C",".private-web01-hold",*a]).decode().strip()
     req(git("rev-parse","HEAD")==HOLD and git("rev-parse","HEAD^{tree}")==HOLD_TREE,"HOLD")
