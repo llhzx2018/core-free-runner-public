@@ -103,7 +103,7 @@ def retained():
         pieces.append(raw)
     raw = b"".join(pieces)
     need(len(raw)==3861866 and sha(raw)=="302af9026a2b9056da6fde258e1a5a746db5a10cde9a55abf32f1e4604b57074" and
-         hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\\0"+raw).hexdigest()=="81383336587ad79e3c87fde4925ec0973294ad82", "BUNDLE_BYTES")
+         hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="81383336587ad79e3c87fde4925ec0973294ad82", "BUNDLE_BYTES")
     import io
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         need(set(z.namelist())==ASSETS and len(z.namelist())==3 and z.testzip() is None, "BUNDLE_CONTENT")
