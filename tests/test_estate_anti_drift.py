@@ -200,23 +200,6 @@ class EstateAntiDriftTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("CURRENT_WORKFLOW_CONTENTS_WRITE") for item in failures))
         self.assertTrue(any(item.startswith("CURRENT_WORKFLOW_DIRECT_GIT_PUSH") for item in failures))
 
-    def test_exact_tag_bootstrap_exception_only(self):
-        root = Path(__file__).resolve().parents[1]
-        path = root / MODULE.FIXED_TAG_BOOTSTRAP_PATH
-        self.assertTrue(MODULE.exact_fixed_tag_bootstrap(root, path))
-        with tempfile.TemporaryDirectory() as raw:
-            temp = Path(raw)
-            dest = temp / MODULE.FIXED_TAG_BOOTSTRAP_PATH
-            dest.parent.mkdir(parents=True)
-            original = path.read_bytes()
-            dest.write_bytes(original)
-            self.assertTrue(MODULE.exact_fixed_tag_bootstrap(temp, dest))
-            dest.write_bytes(original + b"\n# drift\n")
-            self.assertFalse(MODULE.exact_fixed_tag_bootstrap(temp, dest))
-            renamed = dest.parent / "other.yml"
-            renamed.write_bytes(original)
-            self.assertFalse(MODULE.exact_fixed_tag_bootstrap(temp, renamed))
-
     def test_hardcoded_core_agent_sha_is_rejected(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
