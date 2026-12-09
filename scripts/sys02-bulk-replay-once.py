@@ -63,7 +63,7 @@ bulk="""    $bulkSeen=false;
     $offers=get_site_transient('update_plugins');
     $offer=$offers->response['SLUG']??null;
     CHECK(is_object($offer)&&$offer->new_version===$target&&$offer->package===$asset['url'],'EXACT_NATIVE_DISCOVERY');
-    $u=new Plugin_Upgrader(new Automatic_Upgrader_Skin());
+    $u=new Plugin_Upgrader(new Bulk_Plugin_Upgrader_Skin());
     $bulk=$u->bulk_upgrade(['SLUG']);
     CHECK($bulkSeen,'REAL_BULK_CONTEXT_AND_CANONICAL_PATH');
     $result=is_array($bulk)&&!empty($bulk['SLUG'])&&!is_wp_error($bulk['SLUG']);
