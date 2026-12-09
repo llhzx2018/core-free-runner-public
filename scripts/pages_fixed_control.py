@@ -13,9 +13,12 @@ from urllib.parse import urlencode
 from scripts import pages_runtime as runtime
 from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, WEB01_SITES, owner, require, parse_request, parse_web01_fixed_request, web01_site_binding
 
-TAG = "vf-pages-control-v4"
+TAG = "vf-pages-control-v5"
 REF = "refs/tags/" + TAG
-RULESET = "VF Pages production control lock v4"
+RULESET = "VF Pages production control lock v5"
+V4_TAG = "vf-pages-control-v4"
+V4_SOURCE = "ac6500c081b5f9e0764df6772452766e72873bc1"
+V4_RULESET = "VF Pages production control lock v4"
 PREVIOUS_TAG = "vf-pages-control-v3"
 PREVIOUS_SOURCE = "fd6b6db00993ab596a42fe8a571b9bba1019fbb5"
 PREVIOUS_RULESET = "VF Pages production control lock v3"
@@ -24,7 +27,7 @@ PREVIOUS_RULESET = "VF Pages production control lock v3"
 LEGACY_TAG = "vf-pages-control-v2"
 LEGACY_SOURCE = "2261ae09e61ab0cab5a47179674bdc1971ff4acc"
 LEGACY_RULESET = "VF Pages production control lock v2"
-RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET, PREVIOUS_TAG: PREVIOUS_RULESET}
+RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET, PREVIOUS_TAG: PREVIOUS_RULESET, V4_TAG: V4_RULESET}
 WORKFLOW = "pages-fixed-control.yml"
 PREFIX = "VF-S03-PAGES-FIXED-V1"
 BOT, BOT_ID = "github-actions[bot]", 41898282
@@ -77,6 +80,9 @@ def selected_tag(q):
     if q["control"] == PREVIOUS_SOURCE:
         require(q["target"] == "W01" or q["target"] in WEB01_SITES, "FIXED_CONTROL_TARGET")
         return PREVIOUS_TAG
+    if q["control"] == V4_SOURCE:
+        require(q["target"] in WEB01_SITES, "FIXED_CONTROL_TARGET")
+        return V4_TAG
     require(q["target"] in WEB01_SITES, "FIXED_CONTROL_TARGET")
     return TAG
 
@@ -100,8 +106,10 @@ def control_identity(sha, tag=TAG):
         require(sha == LEGACY_SOURCE, "FIXED_LEGACY_SOURCE")
     if tag == PREVIOUS_TAG:
         require(sha == PREVIOUS_SOURCE, "FIXED_PREVIOUS_SOURCE")
+    if tag == V4_TAG:
+        require(sha == V4_SOURCE, "FIXED_V4_SOURCE")
     if tag == TAG:
-        require(sha not in (LEGACY_SOURCE, PREVIOUS_SOURCE), "FIXED_CONTROL_VERSION")
+        require(sha not in (LEGACY_SOURCE, PREVIOUS_SOURCE, V4_SOURCE), "FIXED_CONTROL_VERSION")
     branch = runtime.gh(BASE + "/branches/main")
     head = branch.get("commit", {}).get("sha")
     require(isinstance(head,str) and re.fullmatch(HEX,head), "MAIN_IDENTITY")
