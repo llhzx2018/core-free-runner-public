@@ -85,6 +85,19 @@ class FixedControlTest(unittest.TestCase):
         with self.assertRaises(ValueError): stable_ruleset(rule(), LEGACY_TAG)
         with self.assertRaises(ValueError): control_identity(SHA, LEGACY_TAG)
         with self.assertRaises(ValueError): control_identity(SHA, "main")
+    def test_v5_candidate_preserves_exact_v4_binding(self):
+        for target in ("W01_APP", "W01_DEV"):
+            self.assertEqual(selected_tag({"target":target,"control":V4_SOURCE}), V4_TAG)
+        for target in ("W01", "D01"):
+            with self.assertRaises(ValueError): selected_tag({"target":target,"control":V4_SOURCE})
+        with self.assertRaisesRegex(ValueError,"FIXED_V4_SOURCE"): control_identity(SHA,V4_TAG)
+        with self.assertRaisesRegex(ValueError,"FIXED_CONTROL_VERSION"): control_identity(V4_SOURCE,TAG)
+        v4_rule = {**rule(), "name":V4_RULESET,
+                   "conditions":{"ref_name":{"include":["refs/tags/"+V4_TAG],"exclude":[]}}}
+        stable_ruleset(v4_rule,V4_TAG)
+        with self.assertRaises(ValueError): stable_ruleset(v4_rule,TAG)
+        with self.assertRaises(ValueError): stable_ruleset(rule(),V4_TAG)
+
     def test_distinct_router_head_and_replay(self):
         title=router_title(123)
         row={"id":5,"head_sha":"c"*40,"repository":{"id":REPO_ID},"head_branch":"main",

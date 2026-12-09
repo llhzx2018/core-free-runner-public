@@ -17,7 +17,7 @@ RESERVED = ("cloudflare-pages-production", "cloudflare_account_id", "cloudflare_
 # merge review; protected Environment Owner review remains the independent barrier.
 DEDICATED = {"pages-owner-deploy.yml": "aefcf4601d6aa2cdb8f10fe81894dc0cad7ffbcf",
              "pages-readonly-probe.yml": "3b3f1b25253d2200d1783c83514760170f2773c4",
-             "pages-fixed-control.yml": "b7e6ff88b7d093c32e5dd42cfa089f0ce6ad8ffe"}
+             "pages-fixed-control.yml": "f51d3b6ef8178e629d581264d8914e2d5860161b"}
 # Support direct execution by existing CI as well as module imports.
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
