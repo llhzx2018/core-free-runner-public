@@ -1,4 +1,4 @@
-name: DEV03 permanent identity affected-only proof
+name: DEV03 permanent identity failure diagnosis
 on:
   pull_request:
     types: [opened]
@@ -20,22 +20,10 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'temporary/dev03-permanent-identity-proof-20261209' &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.title == 'TEMP: DEV03 permanent identity affected-only proof' &&
+      github.event.pull_request.title == 'TEMP: DEV03 permanent identity failure diagnosis' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      db:
-        image: mariadb:10.11
-        env:
-          MYSQL_ROOT_PASSWORD: disposable_d03_root
-          MYSQL_DATABASE: wordpress
-          MYSQL_USER: wpuser
-          MYSQL_PASSWORD: disposable_d03_wp
-        ports: [3306:3306]
-        options: >-
-          --health-cmd="healthcheck.sh --connect --innodb_initialized"
-          --health-interval=10s --health-timeout=5s --health-retries=20
     steps:
       - name: Exact private DEV03 checkout, no persisted auth
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -46,14 +34,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           path: private-dev03
-      - name: Exact GOV01 current checkers
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: llhzx2018/gov-doc
-          ref: 0adb2870fc598ddf39464720b40930766cd8fe98
-          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
-          persist-credentials: false
-          path: private-gov
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -62,139 +42,48 @@ jobs:
           php-version: '8.4'
           extensions: mysqli, mbstring, zip, curl, intl
           coverage: none
-      - name: Actual immutable historical Release asset read (trusted control only)
-        id: official
-        continue-on-error: true
-        shell: bash
-        env:
-          VF_PRIVATE_READ_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
-        run: |
-          set -Eeuo pipefail
-          set +x
-          umask 077
-          cd "$RUNNER_TEMP"
-          python3 -B - <<'PY'
-          import hashlib, json, os, pathlib, urllib.error, urllib.parse, urllib.request
-          api = 'https://api.github.com'
-          token = os.environ['VF_PRIVATE_READ_TOKEN']
-          assert token, 'READ_AUTH_MISSING'
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  return None
-          opener = urllib.request.build_opener(NoRedirect())
-          def request(url, accept, auth, limit):
-              headers = {'User-Agent':'VF-DEV03-exact-read-only-proof','Accept':accept}
-              if auth:
-                  assert url.startswith(api + '/')
-                  headers['Authorization'] = 'Bearer ' + token
-                  headers['X-GitHub-Api-Version'] = '2022-11-28'
-              try:
-                  response = opener.open(urllib.request.Request(url, headers=headers), timeout=60)
-              except urllib.error.HTTPError as e:
-                  response = e
-              with response:
-                  code = response.code
-                  location = response.headers.get('Location')
-                  data = response.read(limit+1) if code == 200 else b''
-              assert len(data) <= limit, 'RESPONSE_LIMIT'
-              return code, location, data
-          def read(path):
-              code, _, body = request(api+path,'application/vnd.github+json',True,8*1024*1024)
-              assert code == 200, 'API_READ_HTTP_'+str(code)
-              return json.loads(body)
-          root='/repositories/1486357369'
-          first=read(root)
-          second=read('/repos/llhzx2018/dev-wordpress')
-          for row in (first,second):
-              assert row['id']==1486357369 and row['full_name']=='llhzx2018/dev-wordpress' and row['private'] is True and row['default_branch']=='main'
-          release=read(root+'/releases/tags/v0.1.0')
-          assert release['id']==473203307 and release['tag_name']=='v0.1.0' and release['draft'] is False and release['prerelease'] is False
-          tag=read(root+'/git/ref/tags/v0.1.0')
-          assert tag['ref']=='refs/tags/v0.1.0' and tag['object']=={**tag['object'],'type':'commit','sha':'76e25afae9dcd15f21bf8dd4c1f565f42a2cd9fc'}
-          commit=read(root+'/git/commits/76e25afae9dcd15f21bf8dd4c1f565f42a2cd9fc')
-          assert commit['sha']=='76e25afae9dcd15f21bf8dd4c1f565f42a2cd9fc' and commit['tree']['sha']=='68feb69790989cefa264ccf399fb225b0dad7914'
-          expected={
-              'vf-demo-alpha-v0.1.0.zip':(848581963,22866,'69c528dd1e43e9916012ea76c65222ce6605873afa5e0dbd3d6189ee11f49a6d'),
-              'vf-demo-theme-v0.1.0.zip':(848581962,18102,'1614dbe9597cab37179df149cae468da39b571939a47583961302cbabaa4828c'),
-          }
-          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'dev03-official-legacy'
-          out.mkdir(mode=0o700)
-          for name,(asset_id,size,sha) in expected.items():
-              rows=[a for a in release['assets'] if a['name']==name]
-              assert len(rows)==1 and rows[0]['id']==asset_id and rows[0]['state']=='uploaded' and rows[0]['size']==size and rows[0].get('digest')=='sha256:'+sha
-              code,location,body=request(api+root+'/releases/assets/'+str(asset_id),'application/octet-stream',True,size)
-              if code==302:
-                  u=urllib.parse.urlsplit(location or '')
-                  assert u.scheme=='https' and u.hostname in ('release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com') and u.username is None and u.password is None and u.port is None and not u.fragment and u.path.startswith('/')
-                  code,_,body=request(location,'application/octet-stream',False,size)
-              assert code==200, 'ASSET_HTTP_'+str(code)
-              assert len(body)==size and hashlib.sha256(body).hexdigest()==sha, 'ASSET_INTEGRITY'
-              with (out/name).open('xb') as f: f.write(body)
-          print('DEV03_REAL_OFFICIAL_V010_ASSETS_ID_SOURCE_TREE_BYTES_SHA256=PASS;ZIP_COUNT=2')
-          PY
-      - name: Actual affected source checks without credentials
-        id: source
+      - name: Diagnose exactly two failing assertions without source disclosure
         shell: bash
         run: |
           set -Eeuo pipefail
           set +x
-          umask 077
-          export PYTHONDONTWRITEBYTECODE=1
           cd private-dev03
           test "$(git rev-parse HEAD)" = 1f11449149784b2961397b4e76186c47cf57c99e
-          test "$(git rev-parse HEAD^{tree})" = 68ecdd338e5d811fd093dba44eae7814a0c26a3a
-          python3 -B ../private-gov/governance/agent/project_evolvability_gate.py --project-root .
-          python3 -B ../private-gov/governance/agent/module_boundary_lint.py --manifest docs/architecture/modules.json
-          python3 -B ../private-gov/governance/agent/code_architecture_lint.py --manifest docs/architecture/architecture.json --git-root . --base-sha 76e25afae9dcd15f21bf8dd4c1f565f42a2cd9fc --head-sha 1f11449149784b2961397b4e76186c47cf57c99e
-          for pattern in test_update_identity_preparation.py test_module_selection.py test_materialize.py; do
-            if ! python3 -B -m unittest discover -s tests -p "$pattern" > "$RUNNER_TEMP/dev03-source-test.log" 2>&1; then
-              grep -E '^(FAIL:|ERROR:|Ran [0-9]+ tests|FAILED)' "$RUNNER_TEMP/dev03-source-test.log" || true
-              echo "DEV03_AFFECTED_SOURCE_TEST_FAILED=$pattern"; exit 1
-            fi
-            grep -E '^Ran [0-9]+ tests|^OK$' "$RUNNER_TEMP/dev03-source-test.log"
-            echo "DEV03_AFFECTED_SOURCE_TEST_PASS=$pattern"
-          done
-          php -l tests/wordpress/permanent-update-fixture.php
-          bash -n tests/wordpress/permanent-update-integration.sh
-          echo DEV03_EXACT_AFFECTED_SOURCE_CHECKS=PASS
-      - name: Actual historical-client bridge plus permanent native theme/plugin update
-        if: steps.official.outcome == 'success' && steps.source.outcome == 'success'
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          set +x
-          umask 077
-          export PYTHONDONTWRITEBYTECODE=1
-          cd private-dev03
-          curl -fLSs --retry 1 --connect-timeout 20 --max-time 120 https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o "$RUNNER_TEMP/wp-cli.phar"
-          sudo install -m 755 "$RUNNER_TEMP/wp-cli.phar" /usr/local/bin/wp
-          export WP_PATH="$RUNNER_TEMP/dev03-disposable-wp"
-          mkdir -m 700 "$WP_PATH"
-          wp --path="$WP_PATH" core download --version=7.1.5
-          wp --path="$WP_PATH" config create --dbname=wordpress --dbuser=wpuser --dbpass=disposable_d03_wp --dbhost=127.0.0.1 --skip-check
-          wp --path="$WP_PATH" core install --url=http://127.0.0.1:8091 --title='DEV03 disposable' --admin_user=vfadmin --admin_password=only_disposable_vf_test --admin_email=dev03@example.invalid --skip-email
-          wp --path="$WP_PATH" plugin install "$RUNNER_TEMP/dev03-official-legacy/vf-demo-alpha-v0.1.0.zip" --activate
-          wp --path="$WP_PATH" theme install "$RUNNER_TEMP/dev03-official-legacy/vf-demo-theme-v0.1.0.zip" --activate
-          bash tests/wordpress/native-update-integration.sh > "$RUNNER_TEMP/dev03-legacy-wp.log" 2>&1 || {
-            grep -E '^D03_[A-Z0-9_]+=(PASS|FAIL|YES|NO)$' "$RUNNER_TEMP/dev03-legacy-wp.log" || true
-            echo DEV03_HISTORICAL_NATIVE_BRIDGE=FAIL; exit 1
-          }
-          grep -E '^D03_[A-Z0-9_]+=(PASS|YES)$' "$RUNNER_TEMP/dev03-legacy-wp.log"
-          echo DEV03_UNMODIFIED_OFFICIAL_V010_NATIVE_BRIDGE=PASS
-          export D03_DISPOSABLE_PERMANENT_TEST=1
-          bash tests/wordpress/permanent-update-integration.sh > "$RUNNER_TEMP/dev03-permanent-wp.log" 2>&1 || {
-            grep -E '^D03_[A-Z0-9_]+=(PASS|FAIL|YES|NO)$' "$RUNNER_TEMP/dev03-permanent-wp.log" || true
-            echo DEV03_PERMANENT_NATIVE_FIXTURE=FAIL; exit 1
-          }
-          grep -Fx D03_PERMANENT_NATIVE_THEME_PLUGIN_UPGRADE_RECOVERY_DATA=PASS "$RUNNER_TEMP/dev03-permanent-wp.log"
-      - name: Enforce official-byte read requirement
-        if: always() && steps.official.outcome != 'success'
-        run: exit 1
-      - name: Always remove private input, test logs, and disposable WP
+          python3 -B - <<'PY'
+          import sys, unittest, traceback, re
+          sys.path.insert(0, 'tests')
+          from test_update_identity_preparation import UpdateIdentityPreparationTest
+          class SafeResult(unittest.TestResult):
+              def addFailure(self, test, err):
+                  super().addFailure(test, err)
+                  print('FAILED_TEST=' + test._testMethodName)
+                  for frame in traceback.extract_tb(err[2]):
+                      if frame.filename.endswith('test_update_identity_preparation.py'):
+                          print('ASSERTION_LINE=' + str(frame.lineno))
+                  value = str(err[1])
+                  for marker in ('Legacy settings rejected', 'Legacy discovery failed or stale cache reused', 'Legacy transient must be discarded', 'Exact installed identity cache not reused', 'Previous installed version offer reused after upgrade', 'Wrong component kind reused cached offer', 'Unverified new locator must not be trusted by legacy protocol', 'Original manifest no longer accepted', 'Pinned renamed offer rejected', 'Legacy client mode accepted permanent fields', 'Permanent mode fell back to legacy', 'Full trusted pins rejected', 'Partial pins accepted', 'Parse error', 'Fatal error', 'Cannot declare class', 'syntax error', 'unexpected token', 'No syntax errors detected'):
+                      if marker in value:
+                          print('FAILURE_MARKER=' + marker)
+                  for line in value.splitlines():
+                      if re.fullmatch(r'[0-9a-f]{40}', line.strip("' +-")):
+                          print('BLOB_DIGEST=' + line.strip("' +-"))
+                  print('ASSERTION_TYPE=' + type(err[1]).__name__)
+              def addError(self, test, err):
+                  super().addError(test, err)
+                  print('ERROR_TEST=' + test._testMethodName + ';TYPE=' + type(err[1]).__name__)
+                  for frame in traceback.extract_tb(err[2]):
+                      if frame.filename.endswith('test_update_identity_preparation.py'):
+                          print('ERROR_LINE=' + str(frame.lineno))
+          suite = unittest.TestSuite(UpdateIdentityPreparationTest(name) for name in ('test_exact_sys02_vendor_and_namespace_only_materialization','test_legacy_discovery_and_component_cache'))
+          result = SafeResult()
+          suite.run(result)
+          print('DIAGNOSTIC_TESTS=' + str(result.testsRun) + ';FAILURES=' + str(len(result.failures)) + ';ERRORS=' + str(len(result.errors)))
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+      - name: Always remove private checkout
         if: always()
         shell: bash
         run: |
-          set +x
-          rm -rf -- private-dev03 private-gov "$RUNNER_TEMP/dev03-official-legacy" "$RUNNER_TEMP/dev03-disposable-wp" "$RUNNER_TEMP/wp-cli.phar" "$RUNNER_TEMP/dev03-source-test.log" "$RUNNER_TEMP/dev03-legacy-wp.log" "$RUNNER_TEMP/dev03-permanent-wp.log"
-          test ! -e private-dev03 && test ! -e private-gov && test ! -e "$RUNNER_TEMP/dev03-official-legacy"
+          rm -rf -- private-dev03
+          test ! -e private-dev03
           echo DEV03_TRANSIENT_PRIVATE_CLEANUP=PASS
