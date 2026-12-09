@@ -16,10 +16,10 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 REPO = "llhzx2018/site-web"
-SOURCE = "aea91a01a55f1ee720815a32d65ff42124422058"
-SOURCE_TREE = "7598104b5bf0b1cb24cb32552af211ef42d95466"
+SOURCE = "7949cac198b359f61fd941143fdf68f3c0cd5e56"
+SOURCE_TREE = "c179ea208514d7b1c072007650834e4ed6d3bdf3"
 TAG = "dev-v0.1.4"
-REF = "refs/heads/web01-dev-014-five-workspaces-original-hold-20261209"
+REF = "refs/heads/web01-dev-014-five-workspaces-final-original-hold-20261209"
 BASE = "https://api.github.com/repos/" + REPO + "/"
 FILES = ("vf-dev-site-dev-v0.1.4.zip", "site-manifest.json",
          "RELEASE_PROVENANCE.json", "SHA256SUMS")
@@ -130,7 +130,7 @@ def retain_visuals():
         contents[name]=data
     receipt=json.dumps({"source":SOURCE,"tree":SOURCE_TREE,"visuals":{name:{"bytes":len(data),"sha256":sha(data)} for name,data in contents.items()}},sort_keys=True).encode()+b"\n"
     contents["VISUAL_RECEIPT.json"]=receipt
-    refname="web01-dev-014-five-workspaces-visual-hold-20261209"
+    refname="web01-dev-014-five-workspaces-final-visual-hold-20261209"
     prefix="WEB01_DEV_014_INTERNAL_VISUALS/"
     require(call("GET","git/ref/heads/"+refname,missing=True) is None,"VISUAL_REF_EXISTS")
     blobs={}
