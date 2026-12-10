@@ -1,0 +1,203 @@
+name: APP101 installed WordPress update center integration only
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [main]
+    paths: ['.github/workflows/app101-installed-update-center.yml']
+permissions:
+  contents: read
+concurrency:
+  group: app101-installed-update-center
+  cancel-in-progress: false
+jobs:
+  installed-presentation:
+    if: >-
+      github.repository == 'llhzx2018/system-runner-public' &&
+      github.repository_id == '1334918847' &&
+      github.actor == 'llhzx2018' &&
+      github.triggering_actor == 'llhzx2018' &&
+      github.event.pull_request.user.id == 211045687 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'temporary/app101-installed-update-center-20261210' &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      db:
+        image: mariadb:11.8.8
+        env:
+          MYSQL_ROOT_PASSWORD: disposable_ui_root
+          MYSQL_DATABASE: wordpress
+          MYSQL_USER: wpuser
+          MYSQL_PASSWORD: disposable_ui_wp
+        ports: [3306:3306]
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s --health-timeout=5s --health-retries=20
+    steps:
+      - name: Checkout exact public controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Audit identity
+        env:
+          TARGET_REPO: llhzx2018/app-wp-theme
+          TARGET_VERSION: '1.35.230'
+          TARGET_SHA: 06928444fa7aa3344289cfd8cf2720d047c9d44c
+          TARGET_TREE: d2a8ba9343d17af2b7018c88a06868495d162c57
+        run: |
+          set -Eeuo pipefail
+          test "$(git diff --name-only 005ad9273b80d23f378c602edb9a863ada3a3e11 HEAD | sort)" = "$(printf '%s\n' '.github/workflows/app101-installed-update-center.yml' 'requests/app101-installed-update-center.json' | sort)"
+          python3 scripts/ephemeral_lane_spec.py audit-rendered --spec requests/app101-installed-update-center.json --input .github/workflows/app101-installed-update-center.yml
+      - name: Transient exact source checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: llhzx2018/app-wp-theme
+          ref: 06928444fa7aa3344289cfd8cf2720d047c9d44c
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: private-app101-ui
+      - uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.4'
+          extensions: mysqli, mbstring, zip, curl, intl
+          coverage: none
+      - name: Fresh isolated install and real authenticated admin integration
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          work="$RUNNER_TEMP/app101-installed-ui"
+          wpdir="$work/wordpress"
+          mkdir -m 700 "$work" "$wpdir"
+          cd private-app101-ui
+          test "$(git rev-parse HEAD)" = 06928444fa7aa3344289cfd8cf2720d047c9d44c
+          test "$(git rev-parse 'HEAD^{tree}')" = d2a8ba9343d17af2b7018c88a06868495d162c57
+          test "$(cat VERSION)" = 1.35.230
+          python3 scripts/build_theme_candidate.py --output "$work/theme.zip"
+          cd "$work"
+          curl -fLSs --retry 1 --connect-timeout 20 --max-time 120 https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o "$work/wp-cli.phar"
+          wp() { php "$work/wp-cli.phar" --path="$wpdir" "$@"; }
+          wp core download --version=7.0.2 >"$work/setup.log" 2>&1
+          wp config create --dbname=wordpress --dbuser=wpuser --dbpass=disposable_ui_wp --dbhost=127.0.0.1 --skip-check >>"$work/setup.log" 2>&1
+          wp config set FS_METHOD direct >>"$work/setup.log" 2>&1
+          wp config set WP_HTTP_BLOCK_EXTERNAL true --raw >>"$work/setup.log" 2>&1
+          wp config set DISABLE_WP_CRON true --raw >>"$work/setup.log" 2>&1
+          wp config set AUTOMATIC_UPDATER_DISABLED true --raw >>"$work/setup.log" 2>&1
+          wp core install --url=http://127.0.0.1:8091 --title='APP101 isolated UI' --admin_user=vfadmin --admin_password=only_disposable_app101_ui --admin_email=app101@example.invalid --skip-email >>"$work/setup.log" 2>&1
+          wp theme install "$work/theme.zip" >>"$work/setup.log" 2>&1
+          mkdir -m 700 "$wpdir/wp-content/mu-plugins"
+          cat >"$wpdir/wp-content/mu-plugins/ui-input-fixture.php" <<'PHP'
+          <?php
+          // Disposable UI fixture, not a production plugin. No updater calls.
+          if (get_option('siteurl') !== 'http://127.0.0.1:8091' || get_option('blogname') !== 'APP101 isolated UI') { return; }
+          // Isolate presentation from automatic discovery in this UI-only test.
+          add_action('after_setup_theme', static function(){
+              $client=$GLOBALS['vf_theme_update_client_v1']??null;
+              if ($client) { remove_filter('pre_set_site_transient_update_themes',[$client,'inject_theme_update']); }
+          },200);
+          add_filter('pre_site_transient_update_themes', static function(){
+              return (object)['last_checked'=>time(),'checked'=>['vf-tools-theme'=>'1.35.230'],'response'=>[],'no_update'=>[]];
+          });
+          add_filter('pre_site_transient_update_plugins', static function(){
+              return (object)['last_checked'=>time(),'checked'=>[],'response'=>[],'no_update'=>[]];
+          });
+          add_filter('vf_wp_update_components_v1',static function($components){
+              foreach(['S01-C02'=>['VF Tools Ops','1.21.1121'],'S01-C03'=>['VF Tools M3U8','1.25.105']] as $id=>$item){
+                  $components[$id]=['component_id'=>$id,'name'=>$item[0],'type'=>'PLUGIN','current_version'=>$item[1],'target_version'=>$item[1],'state'=>'UP_TO_DATE','refresh_error_code'=>'','manage_url'=>admin_url('plugins.php')];
+              }
+              return $components;
+          });
+          PHP
+          wp theme activate vf-tools-theme >>"$work/setup.log" 2>&1
+          cat >"$work/seed.php" <<'PHP'
+          <?php
+          if (get_option('siteurl')!=='http://127.0.0.1:8091' || get_option('blogname')!=='APP101 isolated UI') { throw new RuntimeException('FIXTURE_BOUNDARY'); }
+          if (get_stylesheet()!=='vf-tools-theme' || wp_get_theme()->get('Version')!=='1.35.230') { throw new RuntimeException('INSTALLED_IDENTITY'); }
+          if (VF_Theme_Runtime_Authority_V1::verify('1.35.230',get_stylesheet_directory())!==true) { throw new RuntimeException('FRESH_AUTHORITY'); }
+          $scenario=getenv('APP101_UI_SCENARIO');
+          if (!in_array($scenario,['same','blocked','credential'],true)) { throw new RuntimeException('FIXTURE_SCENARIO'); }
+          update_option('vf_private_update_credential_v1','synthetic-disposable-ui-credential-not-a-real-token',false);
+          update_option('vf_s01_c01_update_status_v1',['state'=>'UP_TO_DATE','target_version'=>'1.35.230','error_code'=>''],false);
+          $receipt=['component_id'=>'S01-C03','current_version'=>'1.25.105','status'=>'UP_TO_DATE','target_version'=>'1.25.105','error_code'=>'source_version_not_allowed','ok'=>true,'checked_at'=>gmdate('c'),'checked_at_ts'=>time()];
+          if($scenario==='blocked'){$receipt['status']='SOURCE_VERSION_NOT_ALLOWED';$receipt['target_version']='1.25.106';$receipt['ok']=false;}
+          update_option('vf_wp_update_refresh_receipts_v1',['S01-C03'=>$receipt],false);
+          set_site_transient('vf_wp_update_credential_health_v1',['ok'=>$scenario!=='credential','state'=>$scenario==='credential'?'INVALID':'VERIFIED','error_code'=>$scenario==='credential'?'vf_private_update_http_403':'','checked_at'=>gmdate('c'),'checked_at_ts'=>time()],300);
+          WP_CLI::line('APP101_UI_DB_FIXTURE=PASS');
+          PHP
+          APP101_UI_SCENARIO=same wp eval-file "$work/seed.php" >"$work/seed.log" 2>&1
+          echo APP101_UI_FRESH_INSTALL_AUTHORITY=PASS
+          mkdir -m 700 "$work/node"
+          npm install --prefix "$work/node" --no-audit --no-fund --ignore-scripts playwright@1.56.1 >"$work/npm.log" 2>&1
+          export PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
+          "$work/node/node_modules/.bin/playwright" install chromium >"$work/chromium.log" 2>&1
+          export NODE_PATH="$work/node/node_modules"
+          export APP101_UI_WORK="$work" APP101_UI_WPDIR="$wpdir"
+          cat >"$work/browser.js" <<'JS'
+          const assert=require('node:assert/strict');
+          const {execFileSync}=require('node:child_process');
+          const {chromium}=require('playwright');
+          const work=process.env.APP101_UI_WORK,wpdir=process.env.APP101_UI_WPDIR;
+          const base='http://127.0.0.1:8091';
+          const seed=(scenario)=>execFileSync('php',[work+'/wp-cli.phar','--path='+wpdir,'eval-file',work+'/seed.php'],{env:{...process.env,APP101_UI_SCENARIO:scenario},stdio:'pipe'});
+          (async()=>{
+            const browser=await chromium.launch({headless:true});
+            try{
+              const page=await browser.newPage({viewport:{width:1440,height:1000}});
+              await page.route('**/*',route=>route.request().url().startsWith(base+'/')?route.continue():route.abort());
+              await page.goto(base+'/wp-login.php');
+              await page.locator('#user_login').fill('vfadmin');
+              await page.locator('#user_pass').fill('only_disposable_app101_ui');
+              await Promise.all([page.waitForURL('**/wp-admin/**'),page.locator('#wp-submit').click()]);
+              for(const scenario of ['same','blocked','credential']){
+                seed(scenario);
+                const response=await page.goto(base+'/wp-admin/tools.php?page=vf-private-updates&vf_notice=check_partial');
+                assert.equal(response.status(),200,'ADMIN_HTTP');
+                const root=page.locator('[data-vf-update-body-v8]');
+                await root.waitFor();
+                assert.equal(await root.locator('.vf-update-component').count(),3,'COMPONENT_COUNT');
+                const row=root.locator('#component-S01-C03');
+                assert((await row.innerText()).includes('1.25.105'),'M3U8_VERSION');
+                const summary=root.locator('.vf-update-summary-card').filter({hasText:'需要处理'}).locator('strong');
+                if(scenario==='same'){
+                  assert.equal(await row.locator('.vf-update-status').innerText(),'已是最新','SAME_LABEL');
+                  assert.equal(await summary.innerText(),'0','SAME_ATTENTION_COUNT');
+                  assert.equal(await root.locator('.notice-warning').count(),0,'FALSE_WARNING');
+                  assert.equal(await root.locator('.vf-update-component--current').count(),3,'CURRENT_ROWS');
+                } else if(scenario==='blocked'){
+                  assert.equal(await row.locator('.vf-update-status').innerText(),'升级受限','BLOCK_LABEL');
+                  assert.equal(await summary.innerText(),'1','BLOCK_COUNT');
+                  assert((await row.locator('.vf-update-component__summary').innerText()).length>0,'BLOCK_REASON');
+                } else {
+                  assert.equal(await root.locator('.vf-update-center__overall').innerText(),'更新凭证异常','CREDENTIAL_FAILURE');
+                  assert(await root.locator('.notice-warning').count()>0,'CREDENTIAL_NOTICE');
+                }
+                await root.locator('#vf-update-settings>summary').click();
+                const detail=root.locator('#component-details-S01-C03');
+                assert((await detail.innerText()).includes('source_version_not_allowed'),'TECHNICAL_REASON');
+                assert((await detail.innerText()).includes(scenario==='blocked'?'SOURCE_VERSION_NOT_ALLOWED':'UP_TO_DATE'),'TECHNICAL_STATE');
+                assert(!(await root.innerText()).includes('synthetic-disposable-ui-credential-not-a-real-token'),'CREDENTIAL_REDACTION');
+                console.log('APP101_INSTALLED_UI_'+scenario.toUpperCase()+'=PASS');
+              }
+            }finally{await browser.close();}
+          })().catch(e=>{console.error('APP101_INSTALLED_UI_FAILURE='+e.name);process.exit(1)});
+          JS
+          php -S 127.0.0.1:8091 -t "$wpdir" >"$work/web.log" 2>&1 &
+          server=$!
+          printf '%s\n' "$server" >"$work/web.pid"
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do if curl -fsS http://127.0.0.1:8091/wp-login.php >/dev/null 2>&1; then break; fi; sleep 1; done
+          node "$work/browser.js"
+          echo APP101_UI_REAL_WORDPRESS_PRESENTATION=PASS
+          echo APP101_UI_NATIVE_UPGRADE=NOT_RUN
+      - name: Always clean isolated source and presentation workspace
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          rm -rf -- private-app101-ui "$RUNNER_TEMP/app101-installed-ui"
+          test ! -e private-app101-ui
+          test ! -e "$RUNNER_TEMP/app101-installed-ui"
+          echo APP101_UI_INSTALLED_CLEANUP=PASS
