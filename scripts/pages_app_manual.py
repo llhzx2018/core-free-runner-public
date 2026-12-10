@@ -61,7 +61,7 @@ def router():
     require(isinstance(control,str) and re.fullmatch(fixed.HEX,control),"MANUAL_CONTROL")
     fixed.control_identity(control,fixed.MANUAL_TAG)
     runtime.require_ancestor(fixed.REPO,control,row["head_sha"])
-    fixed.no_active_writer()
+    fixed.no_active_writer(manual_router_id=run)
     fixed.dispatch_native({"ref":fixed.MANUAL_TAG,"inputs":{"comment_id":"0","router_run":str(run),"kind":"sync","target":TARGET}})
 
 def manual_child():

@@ -296,15 +296,33 @@ def queue_cleanup(id):
     runtime.command("QUEUE_CANCEL",["gh","api","--method","POST",BASE+"/actions/runs/"+str(id)+"/cancel"])
     print("QUEUE_EXACT_CANCEL_ACCEPTED;RUN="+str(id)+";PROVIDER_WRITE=NO")
 
-def no_active_writer():
+def no_active_writer(manual_router_id=None):
     # Do not dispatch a second writing run into GitHub's single pending slot.
     # Valid production requests remain serialized; a busy request fails closed.
-    for workflow in ("pages-owner-deploy.yml",WORKFLOW):
+    for workflow in ("pages-owner-deploy.yml",WORKFLOW,MANUAL_WORKFLOW):
         for state in ("queued","pending","requested","waiting","in_progress"):
             rows=runtime.gh(BASE+"/actions/workflows/"+workflow+"/runs?"+urlencode({"status":state,"per_page":100}))
             require(type(rows.get("total_count")) is int and rows["total_count"]==len(rows.get("workflow_runs",[]))<=100,"WRITER_INVENTORY")
             for row in rows["workflow_runs"]:
-                if workflow==WORKFLOW:
+                if workflow==MANUAL_WORKFLOW:
+                    if (row.get("event")=="workflow_dispatch" and row.get("head_branch")=="main"
+                            and owner(row.get("actor")) and owner(row.get("triggering_actor"))
+                            and row.get("id")!=manual_router_id):
+                        raise ValueError("PRODUCTION_WRITER_BUSY")
+                elif workflow==WORKFLOW:
+                    # Close the new ingress/old ingress dispatch race. The old
+                    # fixed router already checks active manual ingress above.
+                    if manual_router_id is not None and row.get("head_branch")=="main" and owner(row.get("actor")):
+                        if row.get("event")=="schedule":
+                            raise ValueError("PRODUCTION_WRITER_BUSY")
+                        if row.get("event")=="issue_comment":
+                            title=re.fullmatch(re.escape(PREFIX)+r" router-([1-9][0-9]*)",row.get("display_title",""))
+                            if title:
+                                comment=runtime.gh(BASE+"/issues/comments/"+title[1])
+                                body=comment.get("body")
+                                if (isinstance(body,str) and
+                                        body.startswith((PREFIX+" SYNC ",PREFIX+" TARGET="))):
+                                    raise ValueError("PRODUCTION_WRITER_BUSY")
                     if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01|W01_APP|W01_DEV) comment-|sync (?:W01|W01_APP) (?:comment-|schedule-|manual-))[1-9][0-9]*",row.get("display_title","")):
                         raise ValueError("PRODUCTION_WRITER_BUSY")
                 elif row.get("event")=="issue_comment":

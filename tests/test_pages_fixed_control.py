@@ -203,3 +203,42 @@ class FixedControlTest(unittest.TestCase):
             self.assertIn(MANUAL_REF,data["jobs"][name]["if"])
         for name in ("deploy","prepare","readonly","public-readback"):
             self.assertNotIn(MANUAL_REF,data["jobs"][name]["if"])
+
+    def test_manual_router_identity_and_writer_inventory(self):
+        from unittest.mock import patch
+        from scripts.pages_app_manual import router_record, TITLE
+        owner_row={"login":OWNER,"id":OWNER_ID}
+        row={"id":123,"repository":{"id":REPO_ID},"event":"workflow_dispatch","head_branch":"main",
+             "run_attempt":1,"actor":owner_row,"triggering_actor":owner_row,
+             "head_sha":SHA,"path":".github/workflows/"+MANUAL_WORKFLOW,
+             "display_title":TITLE,"status":"completed","conclusion":"success","created_at":NOW.isoformat()}
+        with patch.object(runtime,"gh",return_value=row):
+            self.assertEqual(router_record(123,NOW)[0],row)
+        for invalid in ({"actor":{"login":OWNER,"id":1}},{"triggering_actor":{"login":"other","id":1}},
+                        {"run_attempt":2},{"head_branch":MANUAL_TAG},{"path":".github/workflows/"+WORKFLOW},
+                        {"event":"schedule"},{"conclusion":"cancelled"},
+                        {"created_at":(NOW-timedelta(seconds=3601)).isoformat()}):
+            with patch.object(runtime,"gh",return_value={**row,**invalid}),self.assertRaises(ValueError):
+                router_record(123,NOW)
+        def inventory_for(workflow, value):
+            def respond(path):
+                if "/actions/workflows/"+workflow+"/runs?" in path:
+                    return {"total_count":1,"workflow_runs":[value]}
+                return {"total_count":0,"workflow_runs":[]}
+            return respond
+        with patch.object(runtime,"gh",side_effect=inventory_for(MANUAL_WORKFLOW,row)):
+            no_active_writer(manual_router_id=123)
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer()
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer(manual_router_id=124)
+        with patch.object(runtime,"gh",side_effect=inventory_for(WORKFLOW,{**row,"event":"schedule"})):
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer(manual_router_id=123)
+        child={**row,"head_branch":MANUAL_TAG,"display_title":PREFIX+" sync W01_APP manual-123"}
+        with patch.object(runtime,"gh",side_effect=inventory_for(WORKFLOW,child)):
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer()
+        with patch.object(runtime,"gh",return_value={"total_count":1,"workflow_runs":[]}):
+            with self.assertRaisesRegex(ValueError,"WRITER_INVENTORY"):
+                no_active_writer(manual_router_id=123)
