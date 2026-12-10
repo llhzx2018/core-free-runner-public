@@ -53,3 +53,9 @@ The existing reviewed WEB01 App/Dev Pages controls and v4 fixed-Tag provider bou
 S03_WEB01_APP_HOURLY_CONTROL=904253491928586af9dc6b4fa7e06861fd65ab60
 
 Owner approved APP-only hourly operation after actual v5 Writer inventory recovery and actual changed-only public sync. Existing immutable v5 control, GOV01/WEB01 authority, exact issued App v0.6.2 template, reviewed projection, exclusive writer, complete inventory and fail-closed checks remain mandatory at runtime. The existing UTC hourly router uses the fixed reviewed tag, with no alternate writer or Dev scheduling. Actual scheduled execution and unchanged/no-write verification remain separate delivery evidence; this marker alone is not delivery PASS.
+
+## WEB01 App · proposed zero-input manual admission (not activated)
+
+Owner 2026-12-10 authorized a no-parameter GitHub action. The historical v5 tag and its exact core authorization remain immutable; the APP-only `vf-pages-control-app-manual-v1` admission tag is a separate immutable candidate, not another Provider writer. Main's `pages-app-sync.yml` receives only a first-run authenticated Owner workflow_dispatch on protected main, has no private/provider secrets and sends only an internal run ID to the existing fixed-control workflow. The child independently binds the real Owner run, protected tag, v5 core identity and live GOV/WEB01 three-document manual authorization before reusing the existing approved projection, locked handoff, sole production concurrency group, changed-only write and anonymous byte verification. No DEV, deployment, arbitrary input, branch or schedule request is admitted on the APP manual tag.
+
+No tag creation, environment expansion or live activation until independent exact-source review, protected Tag and existing Environment tag-only admission, and accurate GOV/WEB01 adoption. Existing schedule remains until actual APP manual acceptance, after which PR #4981 retires schedule ingress; no new recurring task.

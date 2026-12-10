@@ -171,3 +171,74 @@ class FixedControlTest(unittest.TestCase):
         self.assertIn("!cancelled()",final["if"])
         self.assertEqual(set(final["needs"]),{"admission","readonly","prepare","write-authority","deploy","public-readback","hourly-read","hourly-prepare","hourly-apply"})
         self.assertNotIn("secrets.",str(final))
+
+    def test_app_manual_entry_scope_and_live_authority(self):
+        from scripts.pages_app_manual import validate_manual_inputs, manual_authority, marker, child_title
+        args={"comment_id":"0","router_run":"123","kind":"sync","target":"W01_APP"}
+        self.assertEqual(validate_manual_inputs(args),123)
+        for invalid in ({"target":"W01_DEV"},{"target":"W01"},{"kind":"deploy"},{"comment_id":"123"},{"router_run":"0"},{"extra":"x"}):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                validate_manual_inputs({**args,**invalid})
+        q={"target":"W01_APP","fixed_manual":123,"control":V5_SOURCE,"manual_control":"b"*40,"manual_tree":"c"*40}
+        policy=marker(q)+"\nS03_WEB01_APP_MANUAL_ACTIVE=YES\n"
+        manual_authority(q,policy,policy,policy)
+        for invalid in ("",policy.replace("YES","NO"),policy+marker(q),policy.replace("b"*40,"d"*40)):
+            with self.assertRaises(ValueError):
+                manual_authority(q,policy,policy,invalid)
+        with self.assertRaises(ValueError):
+            manual_authority({**q,"target":"W01_DEV"},policy,policy,policy)
+        self.assertEqual(child_title(123),PREFIX+" sync W01_APP manual-123")
+        root=Path(__file__).resolve().parents[1]/".github/workflows"
+        entry=yaml.load((root/MANUAL_WORKFLOW).read_text(),Loader=StrictLoader)
+        self.assertEqual(set(entry["on"]),{"workflow_dispatch"})
+        self.assertEqual(entry["on"]["workflow_dispatch"],"")
+        job=entry["jobs"]["owner-route"]
+        for guard in ("refs/heads/main","211045687","github.run_attempt == 1","github.triggering_actor == 'llhzx2018'"):
+            self.assertIn(guard,job["if"])
+        self.assertNotIn("environment",job)
+        self.assertNotIn("secrets.",str(job))
+        data=yaml.load((root/WORKFLOW).read_text(),Loader=StrictLoader)
+        self.assertIn(MANUAL_REF,data["concurrency"]["group"])
+        for name in ("hourly-read","hourly-prepare","write-authority","hourly-apply","execution-result"):
+            self.assertIn(MANUAL_REF,data["jobs"][name]["if"])
+        for name in ("deploy","prepare","readonly","public-readback"):
+            self.assertNotIn(MANUAL_REF,data["jobs"][name]["if"])
+
+    def test_manual_router_identity_and_writer_inventory(self):
+        from unittest.mock import patch
+        from scripts.pages_app_manual import router_record, TITLE
+        owner_row={"login":OWNER,"id":OWNER_ID}
+        row={"id":123,"repository":{"id":REPO_ID},"event":"workflow_dispatch","head_branch":"main",
+             "run_attempt":1,"actor":owner_row,"triggering_actor":owner_row,
+             "head_sha":SHA,"path":".github/workflows/"+MANUAL_WORKFLOW,
+             "display_title":TITLE,"status":"completed","conclusion":"success","created_at":NOW.isoformat()}
+        with patch.object(runtime,"gh",return_value=row):
+            self.assertEqual(router_record(123,NOW)[0],row)
+        for invalid in ({"actor":{"login":OWNER,"id":1}},{"triggering_actor":{"login":"other","id":1}},
+                        {"run_attempt":2},{"head_branch":MANUAL_TAG},{"path":".github/workflows/"+WORKFLOW},
+                        {"event":"schedule"},{"conclusion":"cancelled"},
+                        {"created_at":(NOW-timedelta(seconds=3601)).isoformat()}):
+            with patch.object(runtime,"gh",return_value={**row,**invalid}),self.assertRaises(ValueError):
+                router_record(123,NOW)
+        def inventory_for(workflow, value):
+            def respond(path):
+                if "/actions/workflows/"+workflow+"/runs?" in path:
+                    return {"total_count":1,"workflow_runs":[value]}
+                return {"total_count":0,"workflow_runs":[]}
+            return respond
+        with patch.object(runtime,"gh",side_effect=inventory_for(MANUAL_WORKFLOW,row)):
+            no_active_writer(manual_router_id=123)
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer()
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer(manual_router_id=124)
+        with patch.object(runtime,"gh",side_effect=inventory_for(WORKFLOW,{**row,"event":"schedule"})):
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer(manual_router_id=123)
+        child={**row,"head_branch":MANUAL_TAG,"display_title":PREFIX+" sync W01_APP manual-123"}
+        with patch.object(runtime,"gh",side_effect=inventory_for(WORKFLOW,child)):
+            with self.assertRaisesRegex(ValueError,"PRODUCTION_WRITER_BUSY"):
+                no_active_writer()
+        with patch.object(runtime,"gh",return_value={"total_count":1,"workflow_runs":[]}):
+            with self.assertRaisesRegex(ValueError,"WRITER_INVENTORY"):
+                no_active_writer(manual_router_id=123)
