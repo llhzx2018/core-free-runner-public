@@ -16,8 +16,8 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 REPO = "llhzx2018/site-web"
-SOURCE = "93759ffa16491348deccda6d93fc527a0166b593"
-SOURCE_TREE = "4f60dd2699dcb38756109b313c255e47d7378d5d"
+SOURCE = "eb46eec1b614ed50b5be0afba907146e329e0563"
+SOURCE_TREE = "fb68234b9b37642d416e86d9acdb41174ce80cc5"
 TAG = "app-v0.6.3"
 REF = "refs/heads/web01-app-063-original-candidate-hold-20261210"
 BASE = "https://api.github.com/repos/" + REPO + "/"
@@ -43,14 +43,17 @@ def call(method, path, data=None, missing=False):
     if data is not None:
         payload=json.dumps(data, separators=(",", ":")).encode()
         headers["Content-Type"]="application/json"
-    request=Request(BASE+path, data=payload, method=method, headers=headers)
+    # GitHub's documented repository metadata endpoint has no trailing slash.
+    url=BASE.rstrip("/") if path=="" else BASE+path
+    request=Request(url, data=payload, method=method, headers=headers)
     try:
         with urlopen(request,timeout=35) as stream:
             require(stream.status in (200,201), "PRIVATE_API_STATUS")
             return json.loads(stream.read(2_000_000))
     except HTTPError as e:
         if missing and e.code==404:return None
-        raise ValueError("PRIVATE_API_HTTP_"+str(e.code)) from None
+        scope="REPO" if not path else path.split("/")[1].upper()
+        raise ValueError("PRIVATE_API_HTTP_"+str(e.code)+"_"+method+"_"+scope) from None
 
 def tree_entries(sha):
     row=call("GET","git/trees/"+sha+"?recursive=1")
@@ -77,10 +80,16 @@ def verify_hold(commit_sha,contents):
           ";TREE="+commit["tree"]["sha"]+";ZIP_BYTES="+str(len(contents[FILES[0]]))+
           ";ZIP_SHA256="+sha(contents[FILES[0]])+";FILES=4;RELEASE_ISSUED=NO")
 
-def main():
+def preflight():
     repo=call("GET","")
     require(repo.get("id")==1482052934 and repo.get("private") is True and repo.get("full_name")==REPO,
             "PRIVATE_REPOSITORY_ID")
+    source=call("GET","git/commits/"+SOURCE)
+    require(source.get("sha")==SOURCE and source["tree"]["sha"]==SOURCE_TREE,"PRIVATE_SOURCE_TREE")
+    print("APP063_EXISTING_PRIVATE_HOLD_READ_PREFLIGHT=PASS;WRITE=NO")
+
+def main():
+    preflight()
     require(ROOT.is_dir() and not ROOT.is_symlink(), "PRIVATE_ORIGINAL_ROOT")
     contents={p:(ROOT/p).read_bytes() for p in FILES}
     require({x.name for x in ROOT.iterdir()}==set(FILES), "PRIVATE_FOUR_ASSETS")
@@ -124,7 +133,11 @@ def main():
 
 if __name__=="__main__":
     try:
-        main()
+        if sys.argv[1:]==["--preflight"]:
+            preflight()
+        else:
+            require(not sys.argv[1:],"PRIVATE_HOLD_ARGUMENT")
+            main()
     except (ValueError, KeyError, OSError, TypeError, RuntimeError) as e:
         label=str(e)
         print("WEB01_APP063_PRIVATE_HOLD_STOP="+label if re.fullmatch(r"[A-Z_0-9]+",label)
