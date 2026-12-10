@@ -135,7 +135,10 @@ class FixedControlTest(unittest.TestCase):
     def test_actual_workflow_isolation(self):
         p=Path(__file__).resolve().parents[1]/".github/workflows"/WORKFLOW
         data=yaml.load(p.read_text(),Loader=StrictLoader)
-        self.assertEqual(set(data["on"]),{"issue_comment","workflow_dispatch","schedule"})
+        self.assertEqual(set(data["on"]),{"issue_comment","workflow_dispatch"})
+        self.assertNotIn("schedule",data["on"])
+        self.assertNotIn("hourly-router",data["jobs"])
+        self.assertNotIn("schedule-route",p.read_text())
         self.assertIn("s03-pages-nonwriting-",data["concurrency"]["group"])
         self.assertIn("s03-pages-readonly",data["concurrency"]["group"])
         self.assertIn("s03-pages-production",data["concurrency"]["group"])
@@ -153,7 +156,6 @@ class FixedControlTest(unittest.TestCase):
             self.assertNotIn("contents: write",raw)
         self.assertEqual(data["jobs"]["router"]["permissions"]["actions"],"write")
         self.assertNotIn("secrets.",str(data["jobs"]["router"]))
-        self.assertNotIn("secrets.",str(data["jobs"]["hourly-router"]))
         self.assertEqual(data["jobs"]["prepare"]["needs"],"admission")
         self.assertEqual(data["jobs"]["readonly"]["needs"],"admission")
         for name in ("deploy","hourly-apply"):

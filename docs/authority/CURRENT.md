@@ -46,10 +46,12 @@ S03_D01_PAGES_OPERATOR=REVOKED
 
 The former DEV01/vf-ui Pages execution path is RETIRED. DEV01 v0.8.4 Tag, Release, eight original assets, and the historical locked v2/v3/v4 Pages-control tags remain immutable; the old D01 route must not be resumed, dispatched, deployed, rolled back or probed by a current main workflow. DEV01 now owns only Private design assets, Registry, installers and local preview. Physical Cloudflare vf-ui deletion is a final independent Owner dashboard operation; this main source change does not perform a Provider mutation.
 
-The existing reviewed WEB01 App/Dev Pages controls and v4 fixed-Tag provider boundary, separate site releases, W01 hourly policy, Environment credentials and all App/Dev writer admission remain unchanged. Only main event ingress rejects D01. No new control version, Token, secret or Runner.
+The existing reviewed WEB01 App/Dev Pages controls and v4 fixed-Tag provider boundary, separate site releases, W01 existing Owner manual sync policy, Environment credentials and all App/Dev writer admission remain unchanged. Only main event ingress rejects D01. No new control version, Token, secret or Runner.
 
-## WEB01 App · approved existing v5 hourly router adoption
+## WEB01 App · manual-only ingress after actual Owner sync acceptance
 
-S03_WEB01_APP_HOURLY_CONTROL=904253491928586af9dc6b4fa7e06861fd65ab60
+S03_WEB01_APP_MANUAL_ONLY=YES
 
-Owner approved APP-only hourly operation after actual v5 Writer inventory recovery and actual changed-only public sync. Existing immutable v5 control, GOV01/WEB01 authority, exact issued App v0.6.2 template, reviewed projection, exclusive writer, complete inventory and fail-closed checks remain mandatory at runtime. The existing UTC hourly router uses the fixed reviewed tag, with no alternate writer or Dev scheduling. Actual scheduled execution and unchanged/no-write verification remain separate delivery evidence; this marker alone is not delivery PASS.
+Owner 2026-12-10: no recurring APP schedule, alternate scheduler, or provider feedback. Main no longer declares a Pages schedule trigger or hourly router job. The existing Owner-only fresh comment ingress, immutable v5 fixed-control tag, exclusive Writer inventory, exact authority checks, changed-only behavior, protected Environment and provider/HTTPS verification are unchanged. Historical schedule proof and the immutable v5 scheduled child code remain provenance, not a new scheduling authorization. The v5 GOV/WEB01 runtime compatibility authorization markers are not permission to re-enable scheduling.
+
+Merge only after the actual new APP manual entry, issued template, Owner-triggered synchronization and changed-only verification are accepted. Confirm zero active/pending scheduled writer runs before normal retirement; do not disable the shared fixed-control workflow or alter DEV, fixed tags, provider credentials or the sole Writer.
