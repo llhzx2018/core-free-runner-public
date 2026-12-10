@@ -27,7 +27,12 @@ PREVIOUS_RULESET = "VF Pages production control lock v3"
 LEGACY_TAG = "vf-pages-control-v2"
 LEGACY_SOURCE = "2261ae09e61ab0cab5a47179674bdc1971ff4acc"
 LEGACY_RULESET = "VF Pages production control lock v2"
-RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET, PREVIOUS_TAG: PREVIOUS_RULESET, V4_TAG: V4_RULESET}
+V5_SOURCE = "904253491928586af9dc6b4fa7e06861fd65ab60"
+MANUAL_TAG = "vf-pages-control-app-manual-v1"
+MANUAL_REF = "refs/tags/" + MANUAL_TAG
+MANUAL_RULESET = "VF Pages APP manual control lock v1"
+MANUAL_WORKFLOW = "pages-app-sync.yml"
+RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET, PREVIOUS_TAG: PREVIOUS_RULESET, V4_TAG: V4_RULESET, MANUAL_TAG: MANUAL_RULESET}
 WORKFLOW = "pages-fixed-control.yml"
 PREFIX = "VF-S03-PAGES-FIXED-V1"
 BOT, BOT_ID = "github-actions[bot]", 41898282
@@ -134,14 +139,14 @@ def run_title(kind, target, comment):
 def router_title(comment):
     return PREFIX + " router-" + str(comment)
 
-def run_identity(run, run_id, event, ref, title, actor, actor_id, control=None):
+def run_identity(run, run_id, event, ref, title, actor, actor_id, control=None, workflow=WORKFLOW):
     sha = run.get("head_sha")
     require(type(run_id) is int and run_id>0 and run.get("id")==run_id and
             run.get("repository",{}).get("id")==REPO_ID and run.get("event")==event and
             run.get("head_branch")==ref and run.get("display_title")==title and run.get("run_attempt")==1 and
             run.get("actor",{}).get("id")==actor_id and run.get("actor",{}).get("login")==actor and
             run.get("triggering_actor",{}).get("id")==actor_id and run.get("triggering_actor",{}).get("login")==actor and
-            run.get("path","").split("@")[0]==".github/workflows/"+WORKFLOW and
+            run.get("path","").split("@")[0]==".github/workflows/"+workflow and
             isinstance(sha,str) and re.fullmatch(HEX,sha) and (control is None or sha==control), "FIXED_RUN_IDENTITY")
 
 def unique(rows, run_id, title):
@@ -154,13 +159,13 @@ def inventory(event, stamp):
     return runtime.gh(BASE+"/actions/workflows/"+WORKFLOW+"/runs?"+
                       urlencode({"event":event,"created":">="+stamp,"per_page":100}))
 
-def context(event, ref, actor):
+def context(event, ref, actor, workflow=WORKFLOW):
     e = os.environ
     require(e.get("GITHUB_REPOSITORY")==REPO and e.get("GITHUB_REPOSITORY_ID")==str(REPO_ID) and
             e.get("GITHUB_EVENT_NAME")==event and e.get("GITHUB_REF")==ref and
             e.get("GITHUB_ACTOR")==actor and e.get("GITHUB_TRIGGERING_ACTOR")==actor and
             e.get("GITHUB_RUN_ATTEMPT")=="1" and
-            e.get("GITHUB_WORKFLOW_REF")==REPO+"/.github/workflows/"+WORKFLOW+"@"+ref and
+            e.get("GITHUB_WORKFLOW_REF")==REPO+"/.github/workflows/"+workflow+"@"+ref and
             e.get("GITHUB_WORKFLOW_SHA")==e.get("GITHUB_SHA"), "FIXED_CONTEXT")
     require(runtime.command("FIXED_LOCAL",["git","rev-parse","HEAD"]).decode().strip()==e["GITHUB_SHA"], "FIXED_LOCAL_SOURCE")
     return e
@@ -300,7 +305,7 @@ def no_active_writer():
             require(type(rows.get("total_count")) is int and rows["total_count"]==len(rows.get("workflow_runs",[]))<=100,"WRITER_INVENTORY")
             for row in rows["workflow_runs"]:
                 if workflow==WORKFLOW:
-                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01|W01_APP|W01_DEV) comment-|sync (?:W01|W01_APP) (?:comment-|schedule-))[1-9][0-9]*",row.get("display_title","")):
+                    if row.get("event")=="workflow_dispatch" and re.fullmatch(PREFIX+r" (?:deploy (?:D01|W01|W01_APP|W01_DEV) comment-|sync (?:W01|W01_APP) (?:comment-|schedule-|manual-))[1-9][0-9]*",row.get("display_title","")):
                         raise ValueError("PRODUCTION_WRITER_BUSY")
                 elif row.get("event")=="issue_comment":
                     title=re.fullmatch(r"VF-S03-PAGES-V1 comment-([1-9][0-9]*)",row.get("display_title",""))
@@ -338,6 +343,9 @@ def route():
     dispatch_native(args)
 
 def child():
+    if os.environ.get("GITHUB_REF")==MANUAL_REF:
+        from scripts.pages_app_manual import manual_child
+        return manual_child()
     e=context("workflow_dispatch",REF,BOT)
     inputs=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text()).get("inputs",{})
     require(set(inputs)=={"comment_id","router_run","kind","target"} and

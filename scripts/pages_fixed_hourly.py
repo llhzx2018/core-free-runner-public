@@ -57,8 +57,12 @@ def authority():
         q["project_sha256"]=rows[0].split(":")[1]
         require(os.environ.get("EXPECTED_PROJECT_SHA256",q["project_sha256"])==q["project_sha256"],"HOURLY_PROJECT_DRIFT")
         runtime.recheck_web01_adoption(q)
-        active="S03_WEB01_APP_HOURLY_ACTIVE=YES"
-        require(active in current.splitlines() and active in policy.splitlines(),"HOURLY_APP_NOT_AUTHORIZED")
+        if q.get("fixed_manual"):
+            from scripts.pages_app_manual import manual_authority
+            manual_authority(q, policy, current, runtime.text_file(W01,"docs/authority/ACCEPTANCE_MATRIX.md",owning))
+        else:
+            active="S03_WEB01_APP_HOURLY_ACTIVE=YES"
+            require(active in current.splitlines() and active in policy.splitlines(),"HOURLY_APP_NOT_AUTHORIZED")
         runtime.put_output("project_sha256",q["project_sha256"])
     runtime.put_output("gov",gov);runtime.put_output("owning",owning)
     runtime.put_output("repository",runtime.canonical_repository(W01))
@@ -230,9 +234,9 @@ def apply():
         verify_files(site)
         print("W01_AUTO_SYNC=UNCHANGED_VERIFIED;PROVIDER_WRITE=NO")
         return
-    ident=q.get("fixed_schedule") or q.get("fixed_comment")
+    ident=q.get("fixed_manual") or q.get("fixed_schedule") or q.get("fixed_comment")
     require(type(ident) is int and ident>0,"HOURLY_REQUEST_ID")
-    marker="VF-S03-HOURLY-"+("schedule-" if q.get("fixed_schedule") else "owner-")+str(ident)
+    marker=("VF-S03-APP-MANUAL-" if q.get("fixed_manual") else "VF-S03-HOURLY-"+("schedule-" if q.get("fixed_schedule") else "owner-"))+str(ident)
     deployment_inventory(q["target"],account,token,expected_id=id,reject_marker=marker)
     work=ROOT/"provider-work";work.mkdir(mode=0o700)
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}

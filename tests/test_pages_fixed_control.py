@@ -171,3 +171,35 @@ class FixedControlTest(unittest.TestCase):
         self.assertIn("!cancelled()",final["if"])
         self.assertEqual(set(final["needs"]),{"admission","readonly","prepare","write-authority","deploy","public-readback","hourly-read","hourly-prepare","hourly-apply"})
         self.assertNotIn("secrets.",str(final))
+
+    def test_app_manual_entry_scope_and_live_authority(self):
+        from scripts.pages_app_manual import validate_manual_inputs, manual_authority, marker, child_title
+        args={"comment_id":"0","router_run":"123","kind":"sync","target":"W01_APP"}
+        self.assertEqual(validate_manual_inputs(args),123)
+        for invalid in ({"target":"W01_DEV"},{"target":"W01"},{"kind":"deploy"},{"comment_id":"123"},{"router_run":"0"},{"extra":"x"}):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                validate_manual_inputs({**args,**invalid})
+        q={"target":"W01_APP","fixed_manual":123,"control":V5_SOURCE,"manual_control":"b"*40,"manual_tree":"c"*40}
+        policy=marker(q)+"\nS03_WEB01_APP_MANUAL_ACTIVE=YES\n"
+        manual_authority(q,policy,policy,policy)
+        for invalid in ("",policy.replace("YES","NO"),policy+marker(q),policy.replace("b"*40,"d"*40)):
+            with self.assertRaises(ValueError):
+                manual_authority(q,policy,policy,invalid)
+        with self.assertRaises(ValueError):
+            manual_authority({**q,"target":"W01_DEV"},policy,policy,policy)
+        self.assertEqual(child_title(123),PREFIX+" sync W01_APP manual-123")
+        root=Path(__file__).resolve().parents[1]/".github/workflows"
+        entry=yaml.load((root/MANUAL_WORKFLOW).read_text(),Loader=StrictLoader)
+        self.assertEqual(set(entry["on"]),{"workflow_dispatch"})
+        self.assertEqual(entry["on"]["workflow_dispatch"],"")
+        job=entry["jobs"]["owner-route"]
+        for guard in ("refs/heads/main","211045687","github.run_attempt == 1","github.triggering_actor == 'llhzx2018'"):
+            self.assertIn(guard,job["if"])
+        self.assertNotIn("environment",job)
+        self.assertNotIn("secrets.",str(job))
+        data=yaml.load((root/WORKFLOW).read_text(),Loader=StrictLoader)
+        self.assertIn(MANUAL_REF,data["concurrency"]["group"])
+        for name in ("hourly-read","hourly-prepare","write-authority","hourly-apply","execution-result"):
+            self.assertIn(MANUAL_REF,data["jobs"][name]["if"])
+        for name in ("deploy","prepare","readonly","public-readback"):
+            self.assertNotIn(MANUAL_REF,data["jobs"][name]["if"])
