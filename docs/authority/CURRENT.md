@@ -47,3 +47,9 @@ S03_D01_PAGES_OPERATOR=REVOKED
 The former DEV01/vf-ui Pages execution path is RETIRED. DEV01 v0.8.4 Tag, Release, eight original assets, and the historical locked v2/v3/v4 Pages-control tags remain immutable; the old D01 route must not be resumed, dispatched, deployed, rolled back or probed by a current main workflow. DEV01 now owns only Private design assets, Registry, installers and local preview. Physical Cloudflare vf-ui deletion is a final independent Owner dashboard operation; this main source change does not perform a Provider mutation.
 
 The existing reviewed WEB01 App/Dev Pages controls and v4 fixed-Tag provider boundary, separate site releases, W01 hourly policy, Environment credentials and all App/Dev writer admission remain unchanged. Only main event ingress rejects D01. No new control version, Token, secret or Runner.
+
+## WEB01 App · approved existing v5 hourly router adoption
+
+S03_WEB01_APP_HOURLY_CONTROL=904253491928586af9dc6b4fa7e06861fd65ab60
+
+Owner approved APP-only hourly operation after actual v5 Writer inventory recovery and actual changed-only public sync. Existing immutable v5 control, GOV01/WEB01 authority, exact issued App v0.6.2 template, reviewed projection, exclusive writer, complete inventory and fail-closed checks remain mandatory at runtime. The existing UTC hourly router uses the fixed reviewed tag, with no alternate writer or Dev scheduling. Actual scheduled execution and unchanged/no-write verification remain separate delivery evidence; this marker alone is not delivery PASS.
