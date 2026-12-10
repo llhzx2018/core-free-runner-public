@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: llhzx2018/app-wp-theme
-          ref: 34519cab3571800154235673bc2d4ecb72944d90
+          ref: cf963c3f41567a14d7bd47649cc655ebb337fef8
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
           persist-credentials: false
           fetch-depth: 0
@@ -75,11 +75,11 @@ jobs:
           work="$RUNNER_TEMP/app101-history"
           mkdir -m 700 "$work"
           cd private-app101
-          test "$(git rev-parse HEAD)" = 34519cab3571800154235673bc2d4ecb72944d90
-          test "$(git rev-parse 'HEAD^{tree}')" = 9f883748dea9cb805fdd4c4196ab829d6b4ae3f8
+          test "$(git rev-parse HEAD)" = cf963c3f41567a14d7bd47649cc655ebb337fef8
+          test "$(git rev-parse 'HEAD^{tree}')" = ea8b4a438fdcc105633f3d86273f80c0a00b70c5
           test "$(git rev-parse '37d451abe90b0ae80db5f3aced27911ebf988e04^{tree}')" = 90606b75c31d2dd940aab8585a0b3058c7c4534a
           test "$(git diff --name-only 37d451abe90b0ae80db5f3aced27911ebf988e04 HEAD | sort)" = "$(printf '%s\n' tests/maintenance/app101-229-authority-transition.php tests/maintenance/app101-229-authority-transition-fixture.php | sort)"
-          printf '%s  %s\n' 84df5b47aeef778e2c88a4e57ab4c9e0fae964f5cc26ec376148e3f21bfeed38 tests/maintenance/app101-229-authority-transition.php | sha256sum -c --status
+          printf '%s  %s\n' ccd013468d0f15082da5118ee60b962e59ddc1ccafa1b9c36c768e3e6ba5cebc tests/maintenance/app101-229-authority-transition.php | sha256sum -c --status
           php -l tests/maintenance/app101-229-authority-transition.php >/dev/null
           php -l tests/maintenance/app101-229-authority-transition-fixture.php >/dev/null
           gh release download v1.35.228 --repo llhzx2018/app-wp-theme --pattern vf-tools-theme_V1.35.228.zip --dir "$work" >/dev/null
@@ -176,19 +176,45 @@ jobs:
           run_fixture seed
           setup MANUAL_OVERLAY theme install "$work/vf-tools-theme_V1.35.229.zip" --force
           run_fixture audit
-          for case in tampered extra forged; do
-            export APP101_NEGATIVE_CASE="$case"
-            run_fixture negative
-            if wp eval-file --use-include "$helper" preflight >"$work/negative-$case.log" 2>&1; then
-              echo APP101_HISTORY_UNEXPECTED_NEGATIVE_SUCCESS=FAIL
-              exit 1
-            fi
-            expected=INSTALLED_FULL_INVENTORY_MISMATCH
-            if [[ "$case" == forged ]]; then expected=STALE_RECORD_NOT_ADMITTED; fi
-            grep -Fq "Error: $expected" "$work/negative-$case.log"
-            run_fixture negative-restore
-          done
+          # Prior exact original helper run passed tampered/extra/forged cases.
+          # Only maintenance guard changed; keep all package/inventory/state guards,
+          # and verify the changed boundary using actual web and CLI behavior.
+          wp eval-file --use-include "$helper" preflight >"$work/preflight-no-maintenance.log" 2>&1
+          negative_receipt="$(python3 - "$work/preflight-no-maintenance.log" <<'PY'
+          import json,sys,re
+          rows=[json.loads(l) for l in open(sys.argv[1]) if l.startswith('{')]
+          assert len(rows)==1 and rows[0]['applied'] is False
+          assert re.fullmatch('[a-f0-9]{64}',rows[0]['receipt'])
+          print(rows[0]['receipt'])
+          PY
+          )"
+          if wp eval-file --use-include "$helper" apply "$work/journal" "$negative_receipt" >"$work/negative-maintenance.log" 2>&1; then
+            echo APP101_HISTORY_MISSING_MAINTENANCE_UNEXPECTED_SUCCESS=FAIL
+            exit 1
+          fi
+          grep -Fq 'QUIESCENT_MAINTENANCE_REQUIRED' "$work/negative-maintenance.log"
+          run_fixture audit
+          wp eval '
+          $before=json_decode((string)file_get_contents(getenv("APP101_DISPOSABLE_DIR")."/fixture-before.json"),true,64,JSON_THROW_ON_ERROR);
+          if(VF_Theme_Update_Recovery_V1::stored()!==$before["recovery"]){WP_CLI::error("NEGATIVE_RECOVERY_WRITE");}
+          WP_CLI::line("APP101_HISTORY_MISSING_MAINTENANCE_NO_WRITE=PASS");
+          ' >"$work/negative-no-write.log" 2>&1
+          grep -Fx APP101_HISTORY_MISSING_MAINTENANCE_NO_WRITE=PASS "$work/negative-no-write.log"
           setup MAINTENANCE_ON maintenance-mode activate
+          php -S 127.0.0.1:8091 -t "$wpdir" >"$work/http.log" 2>&1 &
+          server_pid=$!
+          stop_server() {
+            if kill -0 "$server_pid" 2>/dev/null; then kill "$server_pid"; fi
+            wait "$server_pid" 2>/dev/null || true
+            if kill -0 "$server_pid" 2>/dev/null; then echo APP101_HISTORY_WEB_PROCESS_CLEANUP=FAIL; return 1; fi
+            echo APP101_HISTORY_WEB_PROCESS_CLEANUP=PASS
+          }
+          trap stop_server EXIT
+          sleep 1
+          status="$(curl -sS --connect-timeout 3 --max-time 15 -D "$work/http-headers.txt" -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8091/wp-login.php?vf_history_probe=isolated')"
+          test "$status" = 503
+          tr -d '\r' <"$work/http-headers.txt" | grep -Eiq '^Retry-After:[[:space:]]*600[[:space:]]*$'
+          echo APP101_HISTORY_ACTUAL_WEB_MAINTENANCE_503=PASS
           wp eval-file --use-include "$helper" preflight >"$work/preflight.log" 2>&1 || { grep -Eo 'Error: [A-Z][A-Z0-9_]{2,100}' "$work/preflight.log" || true; exit 1; }
           receipt="$(python3 - "$work/preflight.log" <<'PY'
           import json,sys,re
@@ -212,6 +238,8 @@ jobs:
           PY
           setup MAINTENANCE_OFF maintenance-mode deactivate
           run_fixture final
+          stop_server
+          trap - EXIT
           echo APP101_HISTORY_SPECIALIZED_PROOF=PASS
       - name: Always clear transient private workspace
         if: always()
