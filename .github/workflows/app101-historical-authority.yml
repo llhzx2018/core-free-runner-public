@@ -101,13 +101,40 @@ jobs:
           mkdir -m 700 "$wpdir" "$work/recovery" "$work/journal"
           curl -fLSs --retry 1 --connect-timeout 20 --max-time 120 https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o "$work/wp-cli.phar"
           wp() { php "$work/wp-cli.phar" --path="$wpdir" "$@"; }
-          wp core download --version=7.0.2 >"$work/setup.log" 2>&1
-          wp config create --dbname=wordpress --dbuser=wpuser --dbpass=disposable_a101_wp --dbhost=127.0.0.1 --skip-check >>"$work/setup.log" 2>&1
-          wp config set FS_METHOD direct >>"$work/setup.log" 2>&1
-          wp config set VF_UPDATE_RECOVERY_DIR "$work/recovery" >>"$work/setup.log" 2>&1
-          wp core install --url=http://127.0.0.1:8091 --title='APP101 disposable' --admin_user=vfadmin --admin_password=only_disposable_app101 --admin_email=app101@example.invalid --skip-email >>"$work/setup.log" 2>&1
-          wp theme install "$work/vf-tools-theme_V1.35.228.zip" --activate >>"$work/setup.log" 2>&1
-          wp option update vf_private_update_credential_v1 'synthetic-disposable-credential-retention' >>"$work/setup.log" 2>&1
+          setup() {
+            local stage="$1" rc=0
+            shift
+            wp "$@" >"$work/setup-$stage.log" 2>&1 || rc=$?
+            if (( rc != 0 )); then
+              echo "APP101_HISTORY_SETUP_STAGE=$stage"
+              echo "APP101_HISTORY_SETUP_EXIT=$rc"
+              python3 - "$work/setup-$stage.log" <<'PY'
+          import re,sys
+          s=open(sys.argv[1],errors='replace').read()
+          patterns={
+            'NETWORK':'Could not resolve|timed out|Failed to download|cURL error',
+            'DB_CONNECTION':'Error establishing a database connection|Access denied for user',
+            'CONFIG':'wp-config.php.*(not found|already exists)|Unable to locate placement',
+            'WPCLI_ARGUMENT':'unknown parameter|Too many positional arguments|invalid.*argument',
+            'FILESYSTEM':'Permission denied|not writable|Could not create directory',
+            'THEME_INSTALL':'The package could not be installed|Theme installation failed|missing the style.css',
+            'WPCLI_BOOTSTRAP':'WordPress is not installed|This does not seem to be a WordPress installation',
+            'PHP_FATAL':'Fatal error|Uncaught|Parse error',
+          }
+          for k,p in patterns.items():
+              if re.search(p,s,re.I):print('APP101_HISTORY_SETUP_DIAGNOSTIC='+k)
+          PY
+              return "$rc"
+            fi
+            echo "APP101_HISTORY_SETUP_$stage=PASS"
+          }
+          setup CORE_DOWNLOAD core download --version=7.0.2
+          setup CONFIG_CREATE config create --dbname=wordpress --dbuser=wpuser --dbpass=disposable_a101_wp --dbhost=127.0.0.1 --skip-check
+          setup CONFIG_FILESYSTEM config set FS_METHOD direct
+          setup CONFIG_RECOVERY config set VF_UPDATE_RECOVERY_DIR "$work/recovery"
+          setup CORE_INSTALL core install --url=http://127.0.0.1:8091 --title='APP101 disposable' --admin_user=vfadmin --admin_password=only_disposable_app101 --admin_email=app101@example.invalid --skip-email
+          setup ORIGINAL_THEME_INSTALL theme install "$work/vf-tools-theme_V1.35.228.zip" --activate
+          setup SYNTHETIC_CREDENTIAL option update vf_private_update_credential_v1 'synthetic-disposable-credential-retention'
           export APP101_DISPOSABLE_TEST=1 APP101_DISPOSABLE_DIR="$work"
           helper="$GITHUB_WORKSPACE/private-app101/tests/maintenance/app101-229-authority-transition.php"
           fixture="$GITHUB_WORKSPACE/private-app101/tests/maintenance/app101-229-authority-transition-fixture.php"
@@ -128,7 +155,7 @@ jobs:
             return "$status"
           }
           run_fixture seed
-          wp theme install "$work/vf-tools-theme_V1.35.229.zip" --force >>"$work/setup.log" 2>&1
+          setup MANUAL_OVERLAY theme install "$work/vf-tools-theme_V1.35.229.zip" --force
           run_fixture audit
           for case in tampered extra forged; do
             export APP101_NEGATIVE_CASE="$case"
@@ -142,7 +169,7 @@ jobs:
             grep -Fq "Error: $expected" "$work/negative-$case.log"
             run_fixture negative-restore
           done
-          wp maintenance-mode activate >>"$work/setup.log" 2>&1
+          setup MAINTENANCE_ON maintenance-mode activate
           wp eval-file "$helper" preflight >"$work/preflight.log" 2>&1 || { grep -Eo 'Error: [A-Z][A-Z0-9_]{2,100}' "$work/preflight.log" || true; exit 1; }
           receipt="$(python3 - "$work/preflight.log" <<'PY'
           import json,sys,re
@@ -164,7 +191,7 @@ jobs:
           assert d['applied'] is True and d['recovery_verified'] is True and d['business_state_preserved'] is True
           print('APP101_HISTORY_GUARDED_APPLY=PASS')
           PY
-          wp maintenance-mode deactivate >>"$work/setup.log" 2>&1
+          setup MAINTENANCE_OFF maintenance-mode deactivate
           run_fixture final
           echo APP101_HISTORY_SPECIALIZED_PROOF=PASS
       - name: Always clear transient private workspace
