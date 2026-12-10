@@ -43,12 +43,37 @@ jobs:
           node --check sites/app/source/app.js
           node --check tests/app-sync-header.browser.mjs
           node --check tests/browser.test.js
-          python3 -B scripts/check_site_source.py
           python3 -B scripts/site_policy.py --site app
           python3 -B -m unittest discover -s tests -p test_site_formal.py
           python3 -B -m unittest discover -s tests -p test_site_pipeline.py
           npm ci --ignore-scripts --no-audit --no-fund
           echo APP063_EXACT_AFFECTED_SOURCE=PASS
+      - name: Exact existing source gate with safe diagnostic
+        id: source_gate
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          set +x
+          cd private-owning
+          python3 -B - <<'PY'
+          import sys,re
+          sys.path.insert(0,"scripts")
+          import check_site_source as gate
+          try:
+              a,d=gate.source_check()
+              print("WEB01_SITE_BUSINESS_SOURCE=PASS;APP_FILES="+str(a)+";DEV_FILES="+str(d))
+          except (OSError,ValueError) as exc:
+              code=str(exc)
+              print("WEB01_SITE_BUSINESS_SOURCE=DENIED;REASON="+(code if re.fullmatch(r"[A-Z_]+",code) else type(exc).__name__))
+              for scope,path,expected in (("APP","sites/app/source",gate.APP_HANDOFF),("DEV","sites/dev/portal",set(gate.DEV01_HANDOFF))):
+                  try:
+                      got=gate.review_source(gate.ROOT/path)
+                      print(scope+"_SOURCE_REVIEW=PASS;MISSING_REQUIRED="+str(len(set(expected)-set(got))))
+                  except (OSError,ValueError) as error:
+                      label=str(error)
+                      print(scope+"_SOURCE_REVIEW=DENIED;REASON="+(label if re.fullmatch(r"[A-Z_]+",label) else type(error).__name__))
+              raise SystemExit(1)
+          PY
       - name: Reuse approved DEV01 versioned design consumption
         env:
           GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
@@ -125,6 +150,11 @@ jobs:
           set +x
           umask 077
           python3 -B scripts/temporary_web01_app063_candidate_hold.py
+      - name: Preserve existing source gate failure; no formal admission if failed
+        if: always()
+        env:
+          SOURCE_GATE: ${{ steps.source_gate.outcome }}
+        run: test "$SOURCE_GATE" = success
       - name: Always remove private source, original bytes and derived data
         if: always()
         run: |
