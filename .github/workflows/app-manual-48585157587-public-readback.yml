@@ -1,0 +1,84 @@
+name: APP manual exact post-write public bytes readback
+on:
+  pull_request:
+    types: [opened]
+    paths: ['.github/workflows/app-manual-48585157587-public-readback.yml']
+permissions: {contents: read, actions: read}
+jobs:
+  verify:
+    if: ${{ github.repository_id == '1334918847' && github.actor_id == '211045687' && github.event.pull_request.user.id == 211045687 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'temporary/app-manual-48585157587-public-readback' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f0c0f9debbac9ca2c32a1b5cedc296eee439beb5
+          persist-credentials: false
+      - name: Exact public handoff and both public hosts, no write
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          test "$(git rev-parse HEAD^{tree})" = 21a7cdb78d05dc460b624d25e20ad99dfde40fcb
+          python3 -B - <<'PY'
+          import hashlib,io,json,os,subprocess,zipfile
+          from pathlib import Path
+          from urllib.parse import quote
+          from urllib.request import Request,build_opener
+          from scripts.pages_contract import web01_site_binding
+          from scripts.pages_release_admission import verify_handoff,digest,allowed_path
+          from scripts.pages_fixed_hourly import web_file
+          from scripts.pages_readonly_target import NoRedirect
+          base="repos/llhzx2018/system-runner-public"
+          def gh(path):
+              return subprocess.check_output(["gh","api",base+"/"+path],timeout=50)
+          row=json.loads(gh("actions/artifacts/16424186112"))
+          assert row["id"]==16424186112 and row["name"]=="verified-public-pages-data-48585157587" and row["expired"] is False
+          assert row["workflow_run"]["id"]==48585157587 and row["workflow_run"]["head_sha"]=="f0c0f9debbac9ca2c32a1b5cedc296eee439beb5"
+          assert row["digest"]=="sha256:6ce01db20c111c4c24383d06387c33fe273a4158362a2b151a64d5f50f196fab" and row["size_in_bytes"]==276607
+          run=json.loads(gh("actions/runs/48585157587"))
+          assert run["head_branch"]=="vf-pages-control-app-manual-v1" and run["run_attempt"]==1 and run["conclusion"]=="failure"
+          raw=gh("actions/artifacts/16424186112/zip")
+          assert len(raw)==276607 and digest(raw)==row["digest"][7:]
+          q={**web01_site_binding("W01_APP","0.6.3"),"target":"W01_APP","source":"905dedf65de94977dc28707020e58dd68b6d32ab","tree":"fb68234b9b37642d416e86d9acdb41174ce80cc5","release":"476871240","asset":"860950938","sha256":"2cf894601d80be90bbd0f8de01bda415c282aad6c3964087ea5319484952cb45"}
+          root=Path(os.environ["RUNNER_TEMP"])/"app-exact-readback"
+          root.mkdir(mode=0o700)
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              rows=z.infolist()
+              names=[x.filename for x in rows if not x.is_dir()]
+              assert len(set(names))==len(names)==18
+              assert all(n=="manifest.json" or (n.startswith("site/") and allowed_path(q["target"],n[5:])) for n in names)
+              assert sum(x.file_size for x in rows)<=20_000_000
+              for n in names:
+                  p=root/n;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(z.read(n))
+          manifest=json.loads((root/"manifest.json").read_bytes())
+          assert verify_handoff(q,root/"site",manifest,digest(json.dumps(manifest,sort_keys=True,separators=(",",":")).encode()))==17
+          print("APP_MANUAL_EXACT_HANDOFF=PASS;ARTIFACT=16424186112;FILES=17",flush=True)
+          failures=[]
+          for p in sorted((root/"site").iterdir()):
+              if p.name=="_headers":continue
+              expected=p.read_bytes()
+              for host in ("vf-app.pages.dev","app.lanlihong.com"):
+                  try:
+                      if host=="vf-app.pages.dev":actual=web_file(p.name)
+                      else:
+                          url="https://"+host+"/"+("" if p.name=="index.html" else quote(p.name,safe="/"))
+                          with build_opener(NoRedirect()).open(Request(url,headers={"User-Agent":"VF-S03-W01-Readback/1","Cache-Control":"no-cache"}),timeout=25) as res:
+                              assert res.status==200 and res.geturl()==url
+                              if p.name=="index.html":
+                                  assert "noindex" in res.headers.get("X-Robots-Tag","").lower() and "default-src 'self'" in res.headers.get("Content-Security-Policy","") and res.headers.get("X-Content-Type-Options","").lower()=="nosniff"
+                              actual=res.read(20_000_001)
+                      same=actual==expected
+                      print("APP_MANUAL_PUBLIC_FILE="+("PASS" if same else "MISMATCH")+";HOST="+host+";FILE="+p.name+";EXPECTED="+digest(expected)+";ACTUAL="+digest(actual),flush=True)
+                      if not same:failures.append(host+"/"+p.name)
+                  except Exception as e:
+                      failures.append(host+"/"+p.name);print("APP_MANUAL_PUBLIC_FILE=ERROR;HOST="+host+";FILE="+p.name+";TYPE="+type(e).__name__,flush=True)
+          assert not failures,"PUBLIC_BYTES_MISMATCH"
+          print("APP_MANUAL_POSTWRITE_BOTH_HOSTS=PASS;FILES=16_EACH;NO_PROVIDER_WRITE",flush=True)
+          PY
+      - if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/app-exact-readback"
+          test ! -e "$RUNNER_TEMP/app-exact-readback"
