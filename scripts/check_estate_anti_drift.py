@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 import json
 import os
 import re
@@ -291,19 +290,6 @@ def verify_infra_authority(authority: dict) -> list[str]:
     return failures
 
 
-# One-time reviewed exact fixed-control ref creation, not a generic write route.
-# Retire this exception immediately after actual ref creation.
-FIXED_TAG_BOOTSTRAP_PATH = ".github/workflows/pages-fixed-tag-create-once.yml"
-FIXED_TAG_BOOTSTRAP_BLOB = "2b4a6c4125fe88b8adcae9d7c72b22b68551822c"
-
-def exact_fixed_tag_bootstrap(root: Path, path: Path) -> bool:
-    candidate = root / FIXED_TAG_BOOTSTRAP_PATH
-    if path != candidate or not candidate.is_file() or candidate.is_symlink():
-        return False
-    raw = candidate.read_bytes()
-    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() == FIXED_TAG_BOOTSTRAP_BLOB
-
-
 def verify_local_workflows(root: Path) -> list[str]:
     failures: list[str] = []
     workflow_root = root / ".github" / "workflows"
@@ -313,7 +299,7 @@ def verify_local_workflows(root: Path) -> list[str]:
 
     for path in workflows:
         text = path.read_text(encoding="utf-8")
-        if re.search(r"(?mi)^\s*contents:\s*write\s*$", text) and not exact_fixed_tag_bootstrap(root, path):
+        if re.search(r"(?mi)^\s*contents:\s*write\s*$", text):
             failures.append(_failure("CURRENT_WORKFLOW_CONTENTS_WRITE", path.name))
         if re.search(r"(?mi)\bgit\s+push\b", text):
             failures.append(_failure("CURRENT_WORKFLOW_DIRECT_GIT_PUSH", path.name))
