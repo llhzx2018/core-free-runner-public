@@ -1,0 +1,130 @@
+name: TEMP WEB01 PR51 read-only control admission
+on:
+  pull_request:
+    branches: [main]
+    types: [opened]
+    paths:
+      - .github/workflows/temp-web01-pr51-readonly-admission.yml
+permissions:
+  contents: read
+jobs:
+  admission:
+    if: >-
+      ${{ github.repository == 'llhzx2018/system-runner-public' &&
+      github.actor_id == 211045687 &&
+      github.event.pull_request.user.id == 211045687 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'temporary/web01-pr51-readonly-admission-20261210' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TARGET_REPO: llhzx2018/site-web
+      TARGET_VERSION: '0.1.5'
+      TARGET_SHA: 5bb76c91359f402a61c597f34ae44416f257f402
+      TARGET_TREE: 5667c2d9eaa9655c9d3f822ca37efd5cca33af1b
+      CANDIDATE_RUN: '48345027264'
+    steps:
+      - name: Checkout same-repository public control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Audit exact target identity before transient read
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git hash-object scripts/ephemeral_lane_spec.py)" = b277deab4bdad0ee4421ae1ffc406ce22c97d0cc
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'web01-pr51-spec.json'
+          p.write_text(json.dumps(dict(schema='vf-ephemeral-lane-spec/v1',lane_id='web01-pr51-readonly-admission',project_id='WEB01',repository=os.environ['TARGET_REPO'],target_version=os.environ['TARGET_VERSION'],target_sha=os.environ['TARGET_SHA'],target_tree=os.environ['TARGET_TREE'],candidate_run=os.environ['CANDIDATE_RUN'])))
+          PY
+          python3 -B scripts/ephemeral_lane_spec.py audit-rendered --spec "$RUNNER_TEMP/web01-pr51-spec.json" --input .github/workflows/temp-web01-pr51-readonly-admission.yml >/dev/null
+          echo WEB01_PR51_TARGET_AUDIT=PASS
+      - name: Transient exact private candidate checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.TARGET_REPO }}
+          ref: ${{ env.TARGET_SHA }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: .vf-pr51-private
+      - name: Verify actual candidate control and exact identity without running issuance
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd .vf-pr51-private
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$TARGET_TREE"
+          test -z "$(git status --porcelain)"
+          test "$(git hash-object .github/workflows/initial-release.yml)" = b200d1b369db5dd99a9101d7ff4306dbfa12b311
+          python3 -B - <<'PY'
+          import os, re, subprocess, json
+          from pathlib import Path
+          path='.github/workflows/initial-release.yml'
+          base='a43968326b62ed19583cf363d0127b83355a7a55'
+          source='16bdcd827971e436c987263751005e89908318a9'
+          head=os.environ['TARGET_SHA']
+          def git(*a):
+              return subprocess.check_output(['git',*a],stderr=subprocess.DEVNULL,text=True).strip()
+          assert git('rev-parse',source+'^{tree}')=='687ea0477c41aa58f44559ff0595c476d0529478'
+          assert git('diff','--name-status','--no-renames',base,head)=='M\t'+path
+          old=subprocess.check_output(['git','show',base+':'+path],text=True,stderr=subprocess.DEVNULL)
+          new=Path(path).read_text()
+          start='          git merge-base --is-ancestor "$WEB01_DEV015_SOURCE" "$GITHUB_SHA"\n'
+          end="          grep -Fx 'FORMAL_RELEASE_PROFILE: PRIVATE_STATIC_ARTIFACT' docs/authority/CURRENT.md"
+          def split(s):
+              a=s.index(start,s.index('  dev-v015-release:\n'))
+              b=s.index(end,a)
+              return s[:a],s[a:b],s[b:]
+          x,y=split(old),split(new)
+          assert x[0]==y[0] and x[2]==y[2]
+          assert len(y[1].splitlines())==7
+          assert all(l.strip().startswith(('git merge-base --is-ancestor ', '# Bind only ', 'test "$(git diff --name-status --no-renames ', 'test "$(git ls-tree ')) for l in y[1].splitlines())
+          def check(sha):
+              env=dict(os.environ,WEB01_DEV015_SOURCE=source,GITHUB_SHA=sha)
+              return subprocess.run(['bash','-e','-c',y[1]],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+          assert check(head)
+          assert not check(base)
+          assert not check(source)
+          print('WEB01_PR51_EXACT_REMOTE_GIT_GUARD=PASS')
+          # A local synthetic child uses one prior Authority blob, without any remote write.
+          # Its paths otherwise match the candidate; the exact gate must reject it.
+          idx=str(Path(os.environ['RUNNER_TEMP'])/'web01-pr51-index')
+          env=dict(os.environ,GIT_INDEX_FILE=idx,GIT_AUTHOR_NAME='VF test',GIT_AUTHOR_EMAIL='vf-test@example.invalid',GIT_COMMITTER_NAME='VF test',GIT_COMMITTER_EMAIL='vf-test@example.invalid')
+          def local(*a):
+              return subprocess.check_output(['git',*a],env=env,stderr=subprocess.DEVNULL,text=True).strip()
+          local('read-tree',head)
+          name='docs/authority/CURRENT.md'
+          blob=git('rev-parse',source+':'+name)
+          local('update-index','--cacheinfo','100644,'+blob+','+name)
+          tree=local('write-tree')
+          synthetic=local('commit-tree',tree,'-p',head,'-m','isolated negative fixture')
+          assert not check(synthetic)
+          Path(idx).unlink(missing_ok=True)
+          print('WEB01_PR51_ACTUAL_AUTHORITY_DRIFT_DENIED=PASS')
+          raw=subprocess.check_output(['ruby','-rjson','-ryaml','-e','d=YAML.load_file(".github/workflows/initial-release.yml", aliases: true); puts JSON.generate(d["jobs"]["dev-v015-release"]["steps"].filter_map{|s| s["run"]})'],text=True,stderr=subprocess.DEVNULL)
+          runs=json.loads(raw)
+          assert len(runs)==5
+          for n,script in enumerate(runs):
+              subprocess.run(['bash','-n'],input=script,text=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+              for body in re.findall(r"(?ms)^python3 -B - <<'PY'\n(.*?)\nPY\s*$",script):
+                  compile(body,'control-step-'+str(n),'exec')
+          print('WEB01_PR51_CONTROL_SYNTAX_AND_UNCHANGED_ISSUANCE_CODE=PASS')
+          print('WEB01_PR51_READ_ONLY_PROOF=PASS')
+          PY
+      - name: Remove transient private checkout and fixture index
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- .vf-pr51-private
+          rm -f -- "$RUNNER_TEMP/web01-pr51-index" "$RUNNER_TEMP/web01-pr51-spec.json"
+          test ! -e .vf-pr51-private
+          test ! -e "$RUNNER_TEMP/web01-pr51-index"
+          echo WEB01_PR51_PRIVATE_CLEANUP=PASS
