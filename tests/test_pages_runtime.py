@@ -312,3 +312,28 @@ class RetainedBlobReadTest(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "GITHUB_BLOB_READ_DENIED;HTTP="+status+
                                  ";KIND="+kind+";EXIT=1\n")
                 self.assertEqual(run.call_count, 1)
+
+
+class Web01BrowserReceiptTest(unittest.TestCase):
+    def test_exact_receipt_and_reviewed_dev_progress(self):
+        from scripts.pages_runtime import require_web01_browser_receipt
+        for host in ("vf-dev.pages.dev", "dev.lanlihong.com"):
+            receipt = ("WEB01_ONLINE_BROWSER=PASS;SITE=dev;HOST="+host+
+                       ";VIEWPORTS=390,768,1440").encode()
+            progress = [
+                ("WEB01_DEV014_FIVE_DUTIES_REAL_BROWSER=PASS;WIDTH="+str(width)+
+                 ";AREAS=2;VIEWS=10;THEMES=2;REAL_MODULES=12;EXPERIENCES=11").encode()
+                for width in (390,768,1440)]
+            for lines in ([receipt], progress+[receipt]):
+                require_web01_browser_receipt(b"\n".join(lines)+b"\n", "dev", host)
+            for lines in (progress, progress[:2]+[receipt], progress[::-1]+[receipt],
+                          progress+[receipt,receipt], [b"unknown",receipt],
+                          progress+[receipt.replace(host.encode(),b"wrong.example")],
+                          [receipt.replace(b"390,768,1440",b"390,1440")]):
+                with self.subTest(host=host, lines=lines), self.assertRaisesRegex(
+                        ValueError, "WEB01_ONLINE_BROWSER_PROOF"):
+                    require_web01_browser_receipt(b"\n".join(lines), "dev", host)
+            app = b"WEB01_ONLINE_BROWSER=PASS;SITE=app;HOST=vf-app.pages.dev;VIEWPORTS=390,768,1440"
+            require_web01_browser_receipt(app, "app", "vf-app.pages.dev")
+            with self.assertRaisesRegex(ValueError, "WEB01_ONLINE_BROWSER_PROOF"):
+                require_web01_browser_receipt(b"\n".join(progress+[app]), "app", "vf-app.pages.dev")
