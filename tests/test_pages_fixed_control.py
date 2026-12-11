@@ -302,7 +302,7 @@ class FixedControlTest(unittest.TestCase):
             self.assertIn(DIRECT_REF,data["jobs"][name]["if"])
             self.assertIn("inputs.comment_id != '0'",data["jobs"][name]["if"])
         for name in ("hourly-read","hourly-prepare","hourly-apply"):
-            self.assertNotIn(DIRECT_REF,data["jobs"][name]["if"])
+            self.assertIn("(github.ref == '"+MANUAL_REF+"' || github.ref == '"+DIRECT_REF+"') && inputs.kind == 'sync' && inputs.target == 'W01_APP' && inputs.comment_id == '0'",data["jobs"][name]["if"])
         for name in ("hourly-read","hourly-prepare","write-authority","hourly-apply","execution-result"):
             self.assertIn(MANUAL_REF,data["jobs"][name]["if"])
         for name in ("deploy","prepare","readonly","public-readback"):

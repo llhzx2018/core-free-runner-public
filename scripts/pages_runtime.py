@@ -745,8 +745,12 @@ def browser_readback(source):
     elif q["target"] in WEB01_SITES:
         command("WEB01_BROWSER_DEPS",["npm","ci","--ignore-scripts","--no-audit","--no-fund"],cwd=source,env=env)
         command("WEB01_CHROMIUM",["npx","--no-install","playwright","install","--with-deps","chromium"],cwd=source,env=env)
-        result = command("WEB01_ONLINE_BROWSER",["node",site_config(q["target"])["verifier"],q["site_id"],str(site),"--online","https://"+host],cwd=source,env=env)
-        require(result.strip() == ("WEB01_ONLINE_BROWSER=PASS;SITE="+q["site_id"]+";HOST="+host+";VIEWPORTS=390,768,1440").encode(),"WEB01_ONLINE_BROWSER_PROOF")
+        hosts=[host]
+        if q.get("delivery_mode")=="retained-static":
+            hosts.append(site_config(q["target"])["custom_domain"])
+        for checked_host in hosts:
+            result = command("WEB01_ONLINE_BROWSER",["node",site_config(q["target"])["verifier"],q["site_id"],str(site),"--online","https://"+checked_host],cwd=source,env=env)
+            require(result.strip() == ("WEB01_ONLINE_BROWSER=PASS;SITE="+q["site_id"]+";HOST="+checked_host+";VIEWPORTS=390,768,1440").encode(),"WEB01_ONLINE_BROWSER_PROOF")
     else:
         command("W01_BROWSER_DEPS", ["npm", "install", "--no-save", "--package-lock=false",
                 "--no-audit", "--no-fund", "playwright@1.65.1"], cwd=source, env=env)
