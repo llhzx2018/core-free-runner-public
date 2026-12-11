@@ -132,7 +132,7 @@ class FixedControlTest(unittest.TestCase):
                 self.assertEqual(probe["pages_project"],registry[target]["pages_project"])
             for target in ("SITE_DOCS_TEST","SITE_STATUS_TEST"):
                 q=contract.web01_site_binding(target,"0.1.0")
-                q.update(source=SHA,tree="b"*40,delivery_mode="retained-static",hold="c"*40)
+                q.update(version="0.1.0",source=SHA,tree="b"*40,delivery_mode="retained-static",hold="c"*40)
                 files={"index.html":b'<meta name="robots" content="noindex">public site',
                        "robots.txt":b"User-agent: *\nDisallow: /",
                        "_headers":b"Content-Security-Policy: default-src 'self'\nX-Content-Type-Options: nosniff\nX-Robots-Tag: noindex",

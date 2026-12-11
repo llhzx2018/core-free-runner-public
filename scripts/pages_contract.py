@@ -124,7 +124,7 @@ FIELDS = ("target", "action", "version", "source", "tree", "release", "asset",
           "bytes", "sha256", "pr", "gov", "owning", "control")
 
 DIRECT_STATIC_REQUEST = re.compile(
-    rf"VF-S03-PAGES-V1 TARGET=([A-Z][A-Z0-9_]{2,39}) ACTION=(deploy)"
+    rf"VF-S03-PAGES-V1 TARGET=([A-Z][A-Z0-9_]{{2,39}}) ACTION=(deploy)"
     rf" VERSION=((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
     rf" SOURCE=({HEX}) TREE=({HEX}) BYTES=([1-9][0-9]{{0,8}})"
     rf" SHA256=([a-f0-9]{{64}}) HOLD=({HEX}) GOV=({HEX}) OWNING=({HEX})"
