@@ -35,20 +35,40 @@ def deny(code):
     raise ValueError(code)
 
 
+def command_failure(stderr):
+    """Classify only explicit evidence, never emit captured subprocess output."""
+    match = re.search(rb"\bHTTP(?:/\d+(?:\.\d+)?)?\s+([1-5]\d{2})\b", stderr)
+    if match:
+        status = match.group(1).decode("ascii")
+        return status, "HTTP_RESPONSE"
+    if re.search(rb"(?i)\b(?:no such host|temporary failure in name resolution|"
+                 rb"could not resolve host|connection reset by peer|connection refused|"
+                 rb"i/o timeout|TLS handshake timeout|network is unreachable)\b", stderr):
+        return "UNKNOWN", "TRANSPORT"
+    if re.search(rb"(?i)\b(?:unknown flag|unknown command|invalid argument)\b", stderr):
+        return "UNKNOWN", "CLI_ARGUMENT"
+    return "UNKNOWN", "UNCLASSIFIED"
+
+
 def command(label, args, cwd=None, env=None):
-    p = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, check=False)
+    try:
+        p = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, check=False)
+    except OSError:
+        print(label + "_DENIED;HTTP=UNKNOWN;KIND=PROCESS_START")
+        deny(label + "_FAILED")
     if p.returncode:
         # No raw commands, private responses, product logs or provider output.
-        s = re.search(rb"\bHTTP\s+(\d{3})\b", p.stderr)
-        print(label + "_DENIED;HTTP=" + (s.group(1).decode() if s else "UNKNOWN"))
+        status, kind = command_failure(p.stderr)
+        print(label + "_DENIED;HTTP=" + status + ";KIND=" + kind +
+              ";EXIT=" + str(p.returncode))
         deny(label + "_FAILED")
     return p.stdout
 
 
-def gh(path):
+def gh(path, *, label="GITHUB_READ"):
     env={k:v for k,v in os.environ.items() if k not in ("CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN")}
-    return json.loads(command("GITHUB_READ", ["gh", "api", path],env=env))
+    return json.loads(command(label, ["gh", "api", path],env=env))
 
 
 def canonical_repository(repo):
@@ -79,18 +99,33 @@ def current(repo):
 
 
 def raw_file(repo, path, ref):
-    api = repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref
+    base = repo_path(repo)
+    api = base + "/contents/" + quote(path, safe="/") + "?ref=" + ref
     data = gh(api)
     require(data.get("type") == "file" and isinstance(data.get("sha"), str)
-            and re.fullmatch(r"[a-f0-9]{40}", data["sha"]), "REPOSITORY_FILE")
-    if data.get("encoding") == "base64" and isinstance(data.get("content"), str) and data["content"]:
-        raw = base64.b64decode(data["content"])
+            and re.fullmatch(r"[a-f0-9]{40}", data["sha"])
+            and type(data.get("size")) is int and data["size"] >= 0, "REPOSITORY_FILE")
+    sha, size = data["sha"], data["size"]
+    if data.get("encoding") == "none" and data.get("content") == "":
+        # Contents metadata omits inline bytes for large files. Select the
+        # documented Git blob representation BEFORE making a binary request,
+        # not as a retry/fallback after a rejected request. Same repository,
+        # same Contents-read credential and exact metadata-bound object only.
+        require(1048576 < size <= 100 * 1024 * 1024, "REPOSITORY_FILE_SIZE")
+        payload = gh(base + "/git/blobs/" + sha, label="GITHUB_BLOB_READ")
+        require(payload.get("sha") == sha and type(payload.get("size")) is int
+                and payload["size"] == size, "REPOSITORY_FILE_BLOB_METADATA")
     else:
-        env={k:v for k,v in os.environ.items() if k not in ("CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN")}
-        raw = command("GITHUB_RAW_FILE", ["gh", "api", "-H",
-                      "Accept: application/vnd.github.raw+json", api], env=env)
+        payload = data
+    require(payload.get("encoding") == "base64"
+            and isinstance(payload.get("content"), str), "REPOSITORY_FILE_ENCODING")
+    try:
+        raw = base64.b64decode("".join(payload["content"].splitlines()), validate=True)
+    except (ValueError, TypeError):
+        deny("REPOSITORY_FILE_ENCODING")
+    require(len(raw) == size, "REPOSITORY_FILE_SIZE")
     blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-    require(data.get("sha") == blob, "REPOSITORY_FILE_BLOB")
+    require(sha == blob, "REPOSITORY_FILE_BLOB")
     return raw
 
 
