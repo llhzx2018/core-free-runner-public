@@ -760,6 +760,24 @@ def public_bytes():
     print("ANONYMOUS_HTTPS_EXACT_BYTES=PASS;FILES=" + str(count))
 
 
+def require_web01_browser_receipt(result, site_id, host):
+    """Consume the exact final receipt; tolerate only the reviewed Dev helper's
+    three deterministic legacy progress records, never arbitrary stdout.
+    The caller must already have required a successful verifier process exit.
+    """
+    expected = ("WEB01_ONLINE_BROWSER=PASS;SITE=" + site_id +
+                ";HOST=" + host + ";VIEWPORTS=390,768,1440").encode()
+    lines = result.strip().splitlines()
+    legacy_progress = [
+        ("WEB01_DEV014_FIVE_DUTIES_REAL_BROWSER=PASS;WIDTH=" + str(width) +
+         ";AREAS=2;VIEWS=10;THEMES=2;REAL_MODULES=12;EXPERIENCES=11").encode()
+        for width in (390, 768, 1440)
+    ]
+    require(lines == [expected] or
+            (site_id == "dev" and lines == legacy_progress + [expected]),
+            "WEB01_ONLINE_BROWSER_PROOF")
+
+
 def browser_readback(source):
     q, site = check_handoff()
     expected = q["source"] if q["target"] == "D01" else q["owning"]
@@ -785,7 +803,7 @@ def browser_readback(source):
             hosts.append(site_config(q["target"])["custom_domain"])
         for checked_host in hosts:
             result = command("WEB01_ONLINE_BROWSER",["node",site_config(q["target"])["verifier"],q["site_id"],str(site),"--online","https://"+checked_host],cwd=source,env=env)
-            require(result.strip() == ("WEB01_ONLINE_BROWSER=PASS;SITE="+q["site_id"]+";HOST="+checked_host+";VIEWPORTS=390,768,1440").encode(),"WEB01_ONLINE_BROWSER_PROOF")
+            require_web01_browser_receipt(result, q["site_id"], checked_host)
     else:
         command("W01_BROWSER_DEPS", ["npm", "install", "--no-save", "--package-lock=false",
                 "--no-audit", "--no-fund", "playwright@1.65.1"], cwd=source, env=env)
