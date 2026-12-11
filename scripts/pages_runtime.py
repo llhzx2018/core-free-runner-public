@@ -315,6 +315,9 @@ def prove_d01_identity():
 
 
 def web01_fixed_marker(q):
+    if q.get("shared_manual") is True:
+        require(q.get("target")=="W01_APP" and q.get("fixed_kind")=="sync","SHARED_MANUAL_MODE")
+        return "S03_PAGES_SHARED_MAIN=YES"
     require(q.get("fixed_kind") in ("probe","deploy","sync"), "WEB01_FIXED_MODE")
     if q.get("delivery_mode") == "retained-static":
         require(q.get("target") in WEB01_SITES and q["fixed_kind"] in ("probe","deploy"),
@@ -333,12 +336,15 @@ def recheck_web01_adoption(q):
     acceptance = text_file(q["repository"], "docs/authority/ACCEPTANCE_MATRIX.md", q["owning"])
     documents = (gov, owning, acceptance)
     require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
-    direct = q.get("delivery_mode") == "retained-static"
+    direct = q.get("delivery_mode") == "retained-static" or q.get("shared_manual") is True
     control_marker = web01_fixed_marker(q)
     prefix = control_marker.split("=",1)[0] + "="
     require(all([line for line in doc.splitlines() if line.startswith(prefix)]
                 == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
     if direct:
+        if site_config(q["target"])["profile"] == "catalog":
+            require(all("S03_WEB01_APP_SHARED_MANUAL=YES" in doc.splitlines() for doc in documents),
+                    "APP_RETAINED_SYNC_NOT_ADOPTED")
         template_writer = "S03_WEB01_TEMPLATE_WRITER=" + q["site_id"] + ":shared-main"
         require(all(template_writer in doc.splitlines() for doc in documents),"SHARED_TEMPLATE_WRITER_NOT_ADOPTED")
         if site_config(q["target"])["profile"] != "catalog":
@@ -400,6 +406,41 @@ def recheck_authority():
     print("LIVE_EXACT_GOV_AND_OWNING=PASS")
 
 
+def retained_original(q,private):
+    """Exact retained original, used by deploy and already-canonical APP sync."""
+    repo=q["repository"]
+    base=repo_path(repo)
+    require(q.get("delivery_mode")=="retained-static" and q["target"] in WEB01_SITES,
+            "RETAINED_MODE")
+    require_ancestor(repo,q["source"],q["owning"])
+    source = gh(base + "/git/commits/" + q["source"])
+    require(source.get("sha") == q["source"] and source.get("tree", {}).get("sha") == q["tree"],
+            "DIRECT_STATIC_SOURCE_TREE")
+    hold = gh(base + "/commits/" + q["hold"])
+    parents = hold.get("parents") or []
+    require(hold.get("sha") == q["hold"] and len(parents) == 1
+            and parents[0].get("sha") == q["source"], "DIRECT_STATIC_HOLD_PARENT")
+    directory = site_config(q["target"])["hold_prefix"] + "_" + q["site_id"].upper() + "_" + q["version"].replace(".", "") + "_ORIGINALS"
+    names = {q["asset_name"], "RELEASE_PROVENANCE.json", "SHA256SUMS", "site-manifest.json"}
+    for name in names:
+        data = raw_file(repo, directory + "/" + name, q["hold"])
+        (private / name).write_bytes(data)
+        (private / name).chmod(0o600)
+    archive = private / q["asset_name"]
+    require(archive.stat().st_size == int(q["bytes"])
+            and digest(archive.read_bytes()) == q["sha256"], "DIRECT_STATIC_ORIGINAL_BYTES")
+    provenance = json.loads((private / "RELEASE_PROVENANCE.json").read_text())
+    require(provenance.get("schema") == "vf.web.formal-source/1"
+            and provenance.get("status") == "formal-eligible-not-issued"
+            and provenance.get("release_id") is None and provenance.get("asset_id") is None
+            and all(provenance.get(k) == v for k, v in {
+                "site_id": q["site_id"], "repository_id": q["repository_id"],
+                "source": q["source"], "tree": q["tree"], "version": q["version"],
+                "asset_name": q["asset_name"], "asset_bytes": int(q["bytes"]),
+                "asset_sha256": q["sha256"], "pages_project": q["pages_project"]}.items()),
+            "DIRECT_STATIC_PROVENANCE")
+
+
 def prepare_download():
     recheck_authority()
     q = request()
@@ -413,32 +454,7 @@ def prepare_download():
 
     if q.get("delivery_mode") == "retained-static":
         require(q["target"] in WEB01_SITES and q["action"] == "deploy", "DIRECT_STATIC_MODE")
-        source = gh(base + "/git/commits/" + q["source"])
-        require(source.get("sha") == q["source"] and source.get("tree", {}).get("sha") == q["tree"],
-                "DIRECT_STATIC_SOURCE_TREE")
-        hold = gh(base + "/commits/" + q["hold"])
-        parents = hold.get("parents") or []
-        require(hold.get("sha") == q["hold"] and len(parents) == 1
-                and parents[0].get("sha") == q["source"], "DIRECT_STATIC_HOLD_PARENT")
-        directory = site_config(q["target"])["hold_prefix"] + "_" + q["site_id"].upper() + "_" + q["version"].replace(".", "") + "_ORIGINALS"
-        names = {q["asset_name"], "RELEASE_PROVENANCE.json", "SHA256SUMS", "site-manifest.json"}
-        for name in names:
-            data = raw_file(repo, directory + "/" + name, q["hold"])
-            (private / name).write_bytes(data)
-            (private / name).chmod(0o600)
-        archive = private / q["asset_name"]
-        require(archive.stat().st_size == int(q["bytes"])
-                and digest(archive.read_bytes()) == q["sha256"], "DIRECT_STATIC_ORIGINAL_BYTES")
-        provenance = json.loads((private / "RELEASE_PROVENANCE.json").read_text())
-        require(provenance.get("schema") == "vf.web.formal-source/1"
-                and provenance.get("status") == "formal-eligible-not-issued"
-                and provenance.get("release_id") is None and provenance.get("asset_id") is None
-                and all(provenance.get(k) == v for k, v in {
-                    "site_id": q["site_id"], "repository_id": q["repository_id"],
-                    "source": q["source"], "tree": q["tree"], "version": q["version"],
-                    "asset_name": q["asset_name"], "asset_bytes": int(q["bytes"]),
-                    "asset_sha256": q["sha256"], "pages_project": q["pages_project"]}.items()),
-                "DIRECT_STATIC_PROVENANCE")
+        retained_original(q,private)
         (ROOT / "release-name").write_text(q["asset_name"])
         print("RETAINED_STATIC_ORIGINAL_BYTES=PASS")
     else:

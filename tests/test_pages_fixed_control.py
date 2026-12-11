@@ -346,3 +346,22 @@ class FixedControlTest(unittest.TestCase):
         with patch.object(runtime,"gh",return_value={"total_count":1,"workflow_runs":[]}):
             with self.assertRaisesRegex(ValueError,"WRITER_INVENTORY"):
                 no_active_writer(manual_router_id=123)
+
+class SharedManualTests(unittest.TestCase):
+    def test_stable_shared_manual_authority(self):
+        from scripts.pages_app_manual import manual_authority
+        q={"shared_manual":True,"target":"W01_APP","fixed_manual":1,"control":"a"*40,"fixed_tree":"b"*40}
+        doc="S03_PAGES_SHARED_MAIN=YES\nS03_WEB01_APP_SHARED_MANUAL=YES\nS03_WEB01_APP_MANUAL_ACTIVE=YES\n"
+        manual_authority(q,doc,doc,doc)
+        for bad in (doc.replace("S03_WEB01_APP_SHARED_MANUAL=YES",""),doc.replace("S03_PAGES_SHARED_MAIN=YES","")):
+            with self.assertRaises(ValueError): manual_authority(q,doc,doc,bad)
+    def test_retained_app_template_explicit_only(self):
+        from scripts.pages_fixed_hourly import retained_template
+        q={"shared_manual":True,"target":"W01_APP"}
+        source="a"*40
+        doc="S03_WEB01_APP_RETAINED_TEMPLATE="+":".join((source,"b"*40,"c"*40,"1.2.3","10","d"*64))
+        self.assertEqual(retained_template(q,source,doc,doc)["hold"],"c"*40)
+        self.assertIsNone(retained_template(q,source,"",""))
+        for a,b in ((doc,""),(doc,doc+"\nS03_WEB01_APP_DEPLOYED_TEMPLATE=x"),(doc.replace(source,"e"*40),doc.replace(source,"e"*40))):
+            with self.assertRaises(ValueError): retained_template(q,source,a,b)
+        with self.assertRaises(ValueError): retained_template({"target":"W01_APP"},source,doc,doc)

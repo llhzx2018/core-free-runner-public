@@ -426,6 +426,9 @@ def child():
             isinstance(inputs["comment_id"],str) and re.fullmatch(r"0|[1-9][0-9]{0,19}",inputs["comment_id"]),
             "FIXED_DISPATCH_INPUT")
     id,router_id=int(inputs["comment_id"]),int(inputs["router_run"])
+    if tag == DIRECT_BRANCH and id==0:
+        from scripts.pages_app_manual import manual_child
+        return manual_child(shared=True)
     if tag == DIRECT_BRANCH:
         require(id > 0 and inputs["target"] in WEB01_SITES and inputs["kind"] in ("probe","deploy"),
                 "DIRECT_STATIC_CHILD_SCOPE")
