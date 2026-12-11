@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from shared_test_comment_request import OWNER, CONTROL_PR, PREFIX, parse_owner_comment, InvalidTask, verify_p07_repository
+from shared_test_comment_request import (OWNER, CONTROL_PR, PREFIX, parse_owner_comment,
+    InvalidTask, verify_p07_repository, gov_review_metadata, gov_source_commands)
 
 
 def request():
@@ -79,6 +80,56 @@ class TestOwnerCommentGateway(unittest.TestCase):
         self.assertIn("P07:app-server-ops", workflow)
         self.assertIn("--verify-p07-repository", workflow)
         self.assertLess(workflow.index("--verify-p07-repository"), workflow.index("Exact private source transient checkout"))
+
+    def test_gov_review_reuses_gateway_and_rejects_cross_project(self):
+        j = request()
+        j.update(project="GOV01", test_id="gov-source-review")
+        j["source"]["repo"] = "llhzx2018/gov-doc"
+        self.assertEqual(admit(event(j))["test_id"], "gov-source-review")
+        for changes in ({"project": "P12"}, {"test_id": "python-syntax"},
+                        {"profile": "heavy"}, {"privacy": "PRIVATE_EVIDENCE"}):
+            bad = dict(j, **changes)
+            with self.assertRaises(InvalidTask):
+                admit(event(bad))
+        for key, value in (("repo", "llhzx2018/vf-doc"), ("tree_sha", None)):
+            bad = copy.deepcopy(j)
+            bad["source"][key] = value
+            with self.assertRaises(InvalidTask):
+                admit(event(bad))
+
+    def test_gov_exact_pr_and_native_command_guard(self):
+        root = "/repos/llhzx2018/gov-doc"
+        base, head, tree = "a"*40, "b"*40, "c"*40
+        identity = {"id": 1334777792}
+        pr = {"number": 9, "state": "open", "user": {"login": OWNER},
+              "head": {"sha": head, "repo": identity},
+              "base": {"ref": "main", "sha": base, "repo": identity}, "body": "test"}
+        responses = {
+            root: dict(identity, full_name="llhzx2018/gov-doc", private=True, default_branch="main"),
+            root+"/git/ref/heads/main": {"object": {"sha": base}},
+            root+"/commits/"+head+"/pulls?per_page=100": [pr],
+            root+"/pulls/9": pr,
+        }
+        def api(method, path):
+            self.assertEqual(method, "GET")
+            return responses[path]
+        self.assertEqual(gov_review_metadata(api, head, tree),
+                         {"base": base, "head": head, "tree": tree, "body": "test"})
+        for bad in (dict(pr, user={"login": "other"}), dict(pr, base=dict(pr["base"], sha=head)),
+                    dict(pr, head=dict(pr["head"], repo={"id": 1})), dict(pr, state="closed")):
+            responses[root+"/pulls/9"] = bad
+            with self.assertRaises(InvalidTask):
+                gov_review_metadata(api, head, tree)
+        prefix = "        run: "
+        valid = prefix+'python3 -B governance/public-authority/tools/global_closure_lint.py --git-base "$BASE_SHA" --git-head "$HEAD_SHA"'
+        unit = prefix+"python3 -B -m unittest discover -s governance/agent -p 'test_repository_entry.py' -v"
+        self.assertEqual(gov_source_commands(valid+"\n"+unit+"\n"+valid, base, head)[0][-4:],
+                         ["--git-base", base, "--git-head", head])
+        self.assertEqual(len(gov_source_commands(valid+"\n"+unit+"\n"+valid, base, head)), 2)
+        for bad in ("bash -c echo", "python3 -B /tmp/a.py", "python3 -B governance/agent/a.py ; echo",
+                    "python3 -B -m unittest discover -s /tmp -p 'test_a.py' -v", "|"):
+            with self.assertRaises(InvalidTask):
+                gov_source_commands(prefix+bad, base, head)
 
     def test_foreign_actor_and_rerun_actor_refused(self):
         with self.assertRaisesRegex(InvalidTask, "COMMENT_OWNER_NOT_VERIFIED"):

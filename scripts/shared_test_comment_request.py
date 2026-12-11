@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -18,13 +21,14 @@ OWNER = "llhzx2018"
 CONTROL_PR = 4475
 PREFIX = "VFTEST_REQUEST_V1\n"
 MAX_BODY_BYTES = 3000
-TEST_IDS = {"git-integrity", "python-syntax"}
+TEST_IDS = {"git-integrity", "python-syntax", "gov-source-review"}
 PROJECT_REPOS = {
     "P11": {"vf-startnew"},
     "P12": {"vf-doc"},
     "P07": {"vf-server-ops", "app-server-ops"},
     "P08": {"vf-adops"},
     "S01": {"vf-tools-theme", "vf-tools-ops", "vf-tools-m3u8"},
+    "GOV01": {"gov-doc"},
 }
 
 
@@ -99,8 +103,130 @@ def parse_owner_comment(event: dict, *, actor: str, triggering_actor: str) -> di
     }
 
 
+GOV_REPO = "llhzx2018/gov-doc"
+GOV_REPO_ID = 1334777792
+GOV_WORKFLOW = ".github/workflows/public-authority-delivery-contract.yml"
+GOV_CHECKS = {"governance/public-authority/tools/global_closure_lint.py",
+              "governance/public-authority/tools/current_dependency_lint.py"}
+GOV_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def gov_review_metadata(api, sha: str, tree: str) -> dict:
+    """Read the exact open Owner PR and current main with existing read-only access."""
+    if not GOV_SHA.fullmatch(sha) or not GOV_SHA.fullmatch(tree):
+        raise InvalidTask("GOV_SOURCE_IDENTITY")
+    root = "/repos/" + GOV_REPO
+    repo = api("GET", root)
+    if (repo.get("id") != GOV_REPO_ID or repo.get("full_name") != GOV_REPO
+            or repo.get("private") is not True or repo.get("default_branch") != "main"):
+        raise InvalidTask("GOV_REPOSITORY_IDENTITY")
+    main = api("GET", root + "/git/ref/heads/main").get("object", {}).get("sha")
+    if not isinstance(main, str) or not GOV_SHA.fullmatch(main) or main == sha:
+        raise InvalidTask("GOV_MAIN_IDENTITY")
+    matches = api("GET", root + "/commits/" + sha + "/pulls?per_page=100")
+    if not isinstance(matches, list):
+        raise InvalidTask("GOV_PR_LOOKUP")
+    candidates = [p for p in matches if p.get("state") == "open"
+                  and p.get("head", {}).get("sha") == sha
+                  and p.get("base", {}).get("ref") == "main"]
+    if len(candidates) != 1 or type(candidates[0].get("number")) is not int:
+        raise InvalidTask("GOV_PR_NOT_UNIQUE")
+    number = candidates[0]["number"]
+    pr = api("GET", root + "/pulls/" + str(number))
+    head, base = pr.get("head", {}), pr.get("base", {})
+    body = pr.get("body")
+    if (number <= 0 or pr.get("number") != number or pr.get("state") != "open"
+            or pr.get("user", {}).get("login") != OWNER
+            or head.get("sha") != sha or head.get("repo", {}).get("id") != GOV_REPO_ID
+            or base.get("sha") != main or base.get("ref") != "main"
+            or base.get("repo", {}).get("id") != GOV_REPO_ID
+            or not isinstance(body, str) or len(body.encode("utf-8")) > 65536):
+        raise InvalidTask("GOV_PR_IDENTITY")
+    return {"base": main, "head": sha, "tree": tree, "body": body}
+
+
+def gov_source_commands(workflow: str, base: str, head: str) -> list[list[str]]:
+    """Reuse native source commands, never execute a shell or a request-supplied command."""
+    commands = []
+    for line in workflow.splitlines():
+        if not re.match(r"^\s*run:", line):
+            continue
+        if not line.startswith("        run: "):
+            raise InvalidTask("GOV_UNSUPPORTED_RUN_FORM")
+        args = shlex.split(line.removeprefix("        run: "))
+        if args[:2] != ["python3", "-B"]:
+            raise InvalidTask("GOV_UNSUPPORTED_COMMAND")
+        tail = args[2:]
+        if len(tail) == 8 and tail[:3] == ["-m", "unittest", "discover"]:
+            if (tail[3] != "-s" or tail[4] not in {"governance/agent", "governance/catalog/tools",
+                    "governance/public-authority/tools", "governance/public-authority/tests"}
+                    or tail[5] != "-p" or not re.fullmatch(r"test_[a-z0-9_]+\.py", tail[6])
+                    or tail[7] != "-v"):
+                raise InvalidTask("GOV_UNSUPPORTED_UNIT_COMMAND")
+        elif tail and re.fullmatch(r"governance/(agent|catalog/tools|public-authority/tools)/[a-z0-9_]+\.py", tail[0]):
+            if tail[1:] == ["--git-base", "$BASE_SHA", "--git-head", "$HEAD_SHA"] and tail[0] in GOV_CHECKS:
+                args = args[:3] + ["--git-base", base, "--git-head", head]
+            elif tail[1:] and not (tail[0].endswith("/global_closure_lint.py")
+                                   and tail[1:] == ["--resolve-trigger", "bootstrap"]):
+                raise InvalidTask("GOV_UNSUPPORTED_SCRIPT_ARGS")
+        else:
+            raise InvalidTask("GOV_UNSUPPORTED_COMMAND")
+        if args not in commands:
+            commands.append(args)
+    if not commands:
+        raise InvalidTask("GOV_NO_NATIVE_COMMANDS")
+    return commands
+
+
+def gov_review_file() -> Path:
+    return Path(os.environ["RUNNER_TEMP"]) / "vf-gov-source-review.json"
+
+
+def run_gov_review() -> None:
+    """Execute exact native source checks; raw private stdout/stderr never leave the job."""
+    meta = json.loads(gov_review_file().read_text(encoding="utf-8"))
+    base, head, tree = (meta[key] for key in ("base", "head", "tree"))
+    if not all(isinstance(x, str) and GOV_SHA.fullmatch(x) for x in (base, head, tree)):
+        raise InvalidTask("GOV_SOURCE_IDENTITY")
+    def git(*args):
+        return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL,
+                                       text=True, timeout=30).strip()
+    if (git("rev-parse", "HEAD") != head or git("rev-parse", "HEAD^{tree}") != tree
+            or git("rev-parse", "refs/remotes/origin/main") != base
+            or git("merge-base", base, head) != base):
+        raise InvalidTask("GOV_CHECKOUT_IDENTITY")
+    old = gov_source_commands(git("show", base + ":" + GOV_WORKFLOW), base, head)
+    new = gov_source_commands(git("show", head + ":" + GOV_WORKFLOW), base, head)
+    commands = old + [cmd for cmd in new if cmd not in old]
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+    for i, command in enumerate(commands, 1):
+        step_env = dict(env)
+        if "--git-base" in command:
+            step_env["PR_BODY"] = meta["body"]
+        result = subprocess.run(command, env=step_env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=180)
+        print("GOV_NATIVE_SOURCE_STEP_" + str(i) + ("=PASS" if result.returncode == 0 else "=FAIL"), flush=True)
+        if result.returncode:
+            raise InvalidTask("GOV_NATIVE_SOURCE_CHECK_FAILED")
+    print("GOV_NATIVE_SOURCE_CHECKS=PASS COUNT=" + str(len(commands)))
+    print("GOV_EXACT_BASE=" + base)
+    print("GOV_EXACT_HEAD=" + head)
+    print("GOV_EXACT_TREE=" + tree)
+
+
 def main() -> int:
     try:
+        if sys.argv[1:] == ["--verify-gov-pr"]:
+            from shared_test_actions_bridge import GithubApiHTTPS
+            meta = gov_review_metadata(GithubApiHTTPS(token=os.environ.get("VF_PRIVATE_READ_TOKEN")),
+                                       os.environ["VF_SHA"], os.environ["VF_TREE"])
+            with gov_review_file().open("x", encoding="utf-8") as f:
+                json.dump(meta, f)
+            print("GOV_EXACT_OWNER_PR=PASS")
+            return 0
+        if sys.argv[1:] == ["--run-gov-review"]:
+            run_gov_review()
+            return 0
         if sys.argv[1:] == ["--verify-p07-repository"]:
             verify_p07_repository(os.environ.get("VF_REPO", ""), os.environ.get("VF_PRIVATE_READ_TOKEN", ""))
             print("P07_CANONICAL_PRIVATE_REPOSITORY=PASS")
@@ -124,7 +250,7 @@ def main() -> int:
         print("VFTEST_OWNER_COMMENT_ADMISSION=PASS")
         print("VFTEST_COMMENT_ID=" + values["comment_id"])
         return 0
-    except (InvalidTask, KeyError, TypeError, ValueError, OSError):
+    except (InvalidTask, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         # Never expose the raw public comment body, a URL, or any secret.
         print("VFTEST_OWNER_COMMENT_ADMISSION=BLOCKED")
         return 2
