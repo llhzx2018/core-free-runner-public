@@ -1,0 +1,516 @@
+"""Common private retained-original release transport; no product build or update."""
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from scripts import pages_runtime as pages
+
+REPO = "llhzx2018/system-runner-public"
+GOV = "llhzx2018/gov-doc"
+RID = 1334918847
+OWNER, OID = "llhzx2018", 211045687
+WORKFLOW = "shared-private-publisher.yml"
+ANCHOR = "SYS03: shared retained-original Publisher"
+PREFIX = "VF-S03-RELEASE-V1 "
+REGISTRY = "governance/authority/VF_GIT_REPOSITORY_REGISTRY_V1.0.json"
+HEX = r"[0-9a-f]{40}"
+DIGEST = r"[0-9a-f]{64}"
+MAX_FILE = 100 * 1024 * 1024
+MAX_TOTAL = 512 * 1024 * 1024
+# Reviewed permission/asset profiles, independently verified against GOV registry.
+# No sealed/retired project, CLI public distribution, SYS02 channel or Pages.
+PROFILES = {
+    "APP01": ("app-start", 1332761748, "P01", ("VF-Start-V{v}-FULL.zip", "VF_Start_V{v}_UPDATE.zip")),
+    "APP02": ("app-library", 1332761996, "P02", ("repair-v{v}.php", "SHA256SUMS.txt", "VF_Library_V{v}_ATOMIC.zip", "VF_Library_V{v}_FULL.zip", "VF_Library_V{v}_RELEASE_MANIFEST.json", "VF_Library_V{v}_RELEASE_NOTES.md", "VF_Library_V{v}_SOURCE.zip", "VF_Library_V{v}_UPDATE.zip")),
+    "APP03": ("app-cloud", 1332742228, "P04", ("RELEASE_PROVENANCE.json", "SHA256SUMS", "VF_Infra_V{v}_FULL.zip", "VF_Infra_V{v}_UPDATE.zip")),
+    "APP06": ("app-adops", 1452541191, "P08", ("RELEASE_NOTES.md", "RELEASE_PROVENANCE.json", "SHA256SUMS", "VF_AdOps_V{v}_FULL.zip", "VF_AdOps_V{v}_UPDATE.zip")),
+    "APP07": ("app-start-new", 1467167617, "P11", ("vf-startnew-full-v{v}.zip", "vf-startnew-atomic-v{v}.zip", "SHA256SUMS", "RELEASE_PROVENANCE.json")),
+    "APP08": ("app-doc", 1467167002, "P12", ("CHANGELOG.md", "machine-receipt.json", "provenance.json", "RELEASE_NOTES.md", "SHA256SUMS.txt", "vf-doc-{v}-atomic.zip", "VF_Doc_V{v}_FULL.zip")),
+    "APP101": ("app-wp-theme", 1332775599, "S01-C01", ("vf-tools-theme_V{v}.zip", "RELEASE_PROVENANCE.json", "SHA256SUMS")),
+    "APP102": ("app-wp-ops", 1332776051, "S01-C02", ("vf-tools-ops_V{v}.zip", "RELEASE_PROVENANCE.json", "SHA256SUMS")),
+    "APP103": ("app-wp-m3u8", 1332775875, "S01-C03", ("vf-tools-m3u8_V{v}.zip", "RELEASE_PROVENANCE.json", "SHA256SUMS")),
+    "DEV01": ("dev-ui", 1480367609, "P09", ("RELEASE_PROVENANCE.json", "SHA256SUMS", "STATIC_BROWSER_PROOF.json", "vf-ui-registry-v{v}.zip", "vf-ui-site-v{v}.zip", "VF-UI-v{v}-Pages-Owner.md", "VF-UI-v{v}-Registry-AI.md", "VF-UI-v{v}-Usage-ZH.md")),
+    "DEV02": ("dev-web", 1486356994, "D02", ("dev-web-starter-v{v}.tar.gz", "dev-web-assets-v{v}.zip")),
+    "DEV03": ("dev-wordpress", 1486357369, "D03", ("RELEASE_PROVENANCE.json", "SHA256SUMS", "vf-demo-alpha-v{v}.zip", "vf-demo-beta-v{v}.zip", "vf-demo-theme-v{v}.zip", "vf-dev03-modules-v{v}.zip", "vf-dev03-starters-v{v}.zip")),
+}
+
+
+def need(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def match(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def pos(value):
+    return type(value) is int and value > 0
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def blob(raw):
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
+def unique_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        need(k not in out, "DUPLICATE_KEY")
+        out[k] = v
+    return out
+
+
+def load(raw):
+    return json.loads(raw, object_pairs_hook=unique_pairs)
+
+
+def profile(project):
+    need(isinstance(project, str) and project in PROFILES, "TARGET_NOT_ADOPTED")
+    name, rid, protocol, patterns = PROFILES[project]
+    return "llhzx2018/" + name, rid, protocol, patterns
+
+
+def names(project, version):
+    return {x.format(v=version) for x in profile(project)[3]}
+
+
+def file_name(a):
+    return a["path"].rsplit("/", 1)[-1]
+
+
+def assets(q):
+    return {file_name(a): a for a in q["assets"]}
+
+
+def validate(body):
+    need(isinstance(body, str) and body.startswith(PREFIX) and len(body) <= 20000, "REQUEST")
+    q = load(body[len(PREFIX):])
+    need(isinstance(q, dict) and set(q) == {"action", "project", "version", "source", "tree",
+         "hold", "hold_tree", "gov", "owning", "control", "assets", "proofs"}, "REQUEST_FIELDS")
+    need(q["action"] == "issue", "ACTION")
+    profile(q["project"])
+    need(match(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", q["version"]) and len(q["version"]) <= 32, "VERSION")
+    need(all(match(HEX, q[k]) for k in ("source", "tree", "hold", "hold_tree", "gov", "owning", "control")) and q["source"] != q["hold"], "IDENTITY")
+    need(isinstance(q["assets"], list) and 1 <= len(q["assets"]) <= 20, "ASSET_COUNT")
+    seen, total = set(), 0
+    for a in q["assets"]:
+        need(isinstance(a, dict) and set(a) == {"path", "blob", "bytes", "sha256"}, "ASSET_FIELDS")
+        path = a["path"]
+        need(isinstance(path, str) and len(path) <= 180 and
+             all(match(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", part) for part in path.split("/")), "ASSET_PATH")
+        parent, sep, name = path.rpartition("/")
+        need(sep and parent in ("private-hold", "release-inputs/v" + q["version"]), "HOLD_DIRECTORY")
+        need(name in names(q["project"], q["version"]) and name not in seen, "ASSET_PROFILE")
+        need(match(HEX, a["blob"]) and match(DIGEST, a["sha256"]) and pos(a["bytes"]) and a["bytes"] <= MAX_FILE, "ASSET_IDENTITY")
+        seen.add(name)
+        total += a["bytes"]
+    need(seen == names(q["project"], q["version"]) and total <= MAX_TOTAL, "COMPLETE_ASSETS")
+    need(isinstance(q["proofs"], list) and 1 <= len(q["proofs"]) <= 12, "PROOF_COUNT")
+    seen = set()
+    for p in q["proofs"]:
+        need(isinstance(p, dict) and set(p) == {"repo", "run", "job", "head", "attempt", "step"}, "PROOF_FIELDS")
+        need(p["repo"] in ("SYS03", "OWNING") and all(pos(p[k]) for k in ("run", "job", "attempt")) and
+             match(HEX, p["head"]) and isinstance(p["step"], str) and 1 <= len(p["step"]) <= 200 and "\n" not in p["step"], "PROOF_IDENTITY")
+        key = (p["repo"], p["run"], p["job"])
+        need(key not in seen, "DUPLICATE_PROOF")
+        seen.add(key)
+    return q
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class API:
+    def call(self, path, method="GET", data=None, missing=False, binary=False):
+        args = ["gh", "api", "--hostname", "github.com", path, "-X", method]
+        if binary:
+            args += ["-H", "Accept: application/octet-stream"]
+        if data is not None:
+            args += ["--input", "-"]
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "GH_TOKEN") if k in os.environ}
+        env.update(GH_PROMPT_DISABLED="1", GH_HOST="github.com")
+        need(bool(env.get("GH_TOKEN")), "CREDENTIAL_MISSING")
+        p = subprocess.run(args, input=None if data is None else json.dumps(data).encode(),
+                           env=env, capture_output=True, timeout=180)
+        if p.returncode:
+            code, _ = pages.command_failure(p.stderr)
+            if missing and method == "GET" and code == "404":
+                return None
+            raise ValueError("API_HTTP_" + code)
+        return p.stdout if binary else load(p.stdout)
+
+    def upload(self, repo, rid, name, raw):
+        need(pos(rid), "RELEASE_ID")
+        url = "https://uploads.github.com/repos/" + repo + "/releases/" + str(rid) + "/assets?name=" + urllib.parse.quote(name, safe="")
+        req = urllib.request.Request(url, data=raw, method="POST", headers={
+            "Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json",
+            "Content-Type": "application/octet-stream", "X-GitHub-Api-Version": "2022-11-28"})
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=180) as r:
+                return load(r.read(1024 * 1024))
+        except urllib.error.HTTPError as e:
+            raise ValueError("UPLOAD_HTTP_" + str(e.code)) from None
+
+
+def get(api, repo, path="", **kw):
+    return api.call("repos/" + repo + path, **kw)
+
+
+def scope(api, project, write=False):
+    repo, rid, _, _ = profile(project)
+    r = get(api, repo)
+    need(r.get("id") == rid and r.get("full_name") == repo and r.get("private") is True and r.get("default_branch") == "main", "PRIVATE_REPOSITORY_IDENTITY")
+    if write:
+        need(r.get("permissions", {}).get("push") is True, "PUBLISHER_SCOPE")
+    return repo
+
+
+def commit_tree(api, repo, commit, tree):
+    row = get(api, repo, "/git/commits/" + commit)
+    need(row.get("sha") == commit and row.get("tree", {}).get("sha") == tree, "GIT_COMMIT_TREE")
+    return row
+
+
+def main_is(api, repo, source):
+    need(get(api, repo, "/git/ref/heads/main").get("object", {}).get("sha") == source, "MAIN_DRIFT")
+
+
+def tree_entry(api, repo, tree, path):
+    parts = path.split("/")
+    for i, part in enumerate(parts):
+        row = get(api, repo, "/git/trees/" + tree)
+        need(row.get("sha") == tree and row.get("truncated") is False, "TREE_INVENTORY")
+        entries = [x for x in row["tree"] if x.get("path") == part]
+        need(len(entries) == 1 and match(HEX, entries[0].get("sha")), "TREE_PATH")
+        x = entries[0]
+        if i < len(parts) - 1:
+            need(x.get("type") == "tree" and x.get("mode") == "040000", "TREE_DIRECTORY")
+            tree = x["sha"]
+        else:
+            need(x.get("type") == "blob" and x.get("mode") in ("100644", "100755") and
+                 type(x.get("size")) is int and 0 <= x["size"] <= MAX_FILE, "REGULAR_GIT_FILE")
+            return x
+    raise ValueError("EMPTY_PATH")
+
+
+def blob_data(api, repo, row):
+    b = get(api, repo, "/git/blobs/" + row["sha"])
+    need(b.get("sha") == row["sha"] and b.get("size") == row["size"] and b.get("encoding") == "base64" and
+         isinstance(b.get("content"), str), "BLOB_METADATA")
+    raw = base64.b64decode("".join(b["content"].splitlines()), validate=True)
+    need(len(raw) == row["size"] and blob(raw) == row["sha"], "GIT_BLOB_BYTES")
+    return raw
+
+
+def read_blob(api, repo, tree, a):
+    row = tree_entry(api, repo, tree, a["path"])
+    need(row["sha"] == a["blob"] and row["size"] == a["bytes"], "ORIGINAL_TREE_ENTRY")
+    raw = blob_data(api, repo, row)
+    need(sha(raw) == a["sha256"], "ORIGINAL_SHA256")
+    return raw
+
+
+def text_at(api, repo, tree, path):
+    row = tree_entry(api, repo, tree, path)
+    need(row["size"] <= 2 * 1024 * 1024, "AUTHORITY_SIZE")
+    return blob_data(api, repo, row).decode("utf-8"), row["sha"]
+
+
+def gov_owning(api, q):
+    repo = scope(api, q["project"])
+    main_is(api, GOV, q["gov"])
+    g = get(api, GOV, "/git/commits/" + q["gov"])
+    need(g.get("sha") == q["gov"] and match(HEX, g.get("tree", {}).get("sha")), "GOV_COMMIT")
+    gt = g["tree"]["sha"]
+    current, _ = text_at(api, GOV, gt, "CURRENT.md")
+    need("skill-release" in current and "Formal Release" in current, "GOV_CURRENT")
+    registry = load(text_at(api, GOV, gt, REGISTRY)[0])
+    _, rid, protocol, _ = profile(q["project"])
+    rows = [r for r in registry["repositories"] if r.get("repository_id") == rid]
+    need(len(rows) == 1 and all(rows[0].get(k) == v for k,v in {
+         "repository": repo, "project_id": protocol, "visibility": "private",
+         "expected_default_branch": "main", "lifecycle": "ACTIVE",
+         "route_status": "CURRENT_ROUTE", "source_class": "VF_OWNED"}.items()), "GOV_SCOPE")
+    main_is(api, repo, q["source"])
+    commit_tree(api, repo, q["source"], q["tree"])
+    need(text_at(api, repo, q["tree"], "VERSION")[0].strip() == q["version"], "OWNING_VERSION")
+    need(text_at(api, repo, q["tree"], "docs/authority/CURRENT.md")[1] == q["owning"], "OWNING_CURRENT")
+    commit_tree(api, repo, q["hold"], q["hold_tree"])
+    cmp = get(api, repo, "/compare/" + q["source"] + "..." + q["hold"])
+    need(cmp.get("status") == "ahead" and cmp.get("merge_base_commit", {}).get("sha") == q["source"], "HOLD_SOURCE_ANCESTRY")
+    return repo
+
+
+def proof_refs(api, q, repo):
+    # The exact Owner GO independently approves semantic applicability and
+    # source/asset relation; generic transport checks the actual cited jobs,
+    # never claims that arbitrary success replaces owning product acceptance.
+    for p in q["proofs"]:
+        rrepo, rid = (REPO, RID) if p["repo"] == "SYS03" else (repo, profile(q["project"])[1])
+        r = get(api, rrepo, "/actions/runs/" + str(p["run"]))
+        j = get(api, rrepo, "/actions/runs/" + str(p["run"]) + "/attempts/" + str(p["attempt"]) + "/jobs?per_page=100")
+        need(r.get("id") == p["run"] and r.get("repository", {}).get("id") == rid and r.get("head_sha") == p["head"] and
+             r.get("run_attempt") == p["attempt"] and r.get("status") == "completed" and r.get("conclusion") == "success" and
+             j.get("total_count", 101) == len(j.get("jobs", [])) <= 100, "PROOF_RUN")
+        found = [x for x in j["jobs"] if x.get("id") == p["job"]]
+        need(len(found) == 1 and found[0].get("run_id") == p["run"] and found[0].get("conclusion") == "success" and
+             any(x.get("name") == p["step"] and x.get("conclusion") == "success" for x in found[0].get("steps", [])), "PROOF_JOB")
+
+
+def owner(row):
+    return row.get("id") == OID and row.get("login") == OWNER
+
+
+def fresh(c):
+    need(owner(c.get("user", {})) and c.get("author_association") == "OWNER" and
+         isinstance(c.get("created_at"), str) and c.get("created_at") == c.get("updated_at"), "UNEDITED_OWNER_GO")
+    age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))).total_seconds()
+    need(0 <= age <= 3600, "STALE_GO")
+
+
+def context(e, env):
+    c, i = e.get("comment", {}), e.get("issue", {})
+    need(e.get("action") == "created" and e.get("repository", {}).get("id") == RID and
+         e.get("repository", {}).get("full_name") == REPO and owner(e.get("sender", {})) and
+         i.get("pull_request") and i.get("state") == "closed" and i.get("title") == ANCHOR and
+         pos(i.get("number")) and pos(c.get("id")), "OWNER_EVENT")
+    need(all(env.get(k) == v for k,v in {"GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_ID": str(RID),
+         "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_ACTOR": OWNER, "GITHUB_ACTOR_ID": str(OID),
+         "GITHUB_TRIGGERING_ACTOR": OWNER, "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+         "GITHUB_WORKFLOW_REF": REPO + "/.github/workflows/" + WORKFLOW + "@refs/heads/main"}.items()), "TRUSTED_MAIN")
+    q = validate(c.get("body"))
+    need(env.get("GITHUB_SHA") == env.get("GITHUB_WORKFLOW_SHA") == q["control"], "CONTROL")
+    fresh(c)
+    return q, c, i["number"]
+
+
+def live_admit(api, q, c, number):
+    pages.require_branch(get(api, REPO, "/branches/main"), q["control"])
+    need(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == q["control"], "CONTROL_CHECKOUT")
+    pr = get(api, REPO, "/pulls/" + str(number))
+    need(pr.get("merged") is True and pr.get("title") == ANCHOR and owner(pr.get("user", {})) and
+         pr.get("base", {}).get("ref") == "main" and pr["base"]["repo"]["id"] == RID and
+         pr["head"]["repo"]["id"] == RID and match(HEX, pr.get("merge_commit_sha")), "CONTROL_ADOPTION")
+    changes = get(api, REPO, "/pulls/" + str(number) + "/files?per_page=100")
+    need(len(changes) == pr.get("changed_files") <= 100 and {".github/workflows/" + WORKFLOW,
+         "scripts/shared_private_publisher.py"} <= {x.get("filename") for x in changes}, "ADOPTED_FILES")
+    cmp = get(api, REPO, "/compare/" + pr["merge_commit_sha"] + "..." + q["control"])
+    need(cmp.get("status") in ("identical", "ahead") and cmp.get("merge_base_commit", {}).get("sha") == pr["merge_commit_sha"], "CONTROL_ANCESTRY")
+    latest = get(api, REPO, "/issues/comments/" + str(c["id"]))
+    fresh(latest)
+    need(all(latest.get(k) == c.get(k) for k in ("id", "body", "created_at", "updated_at", "issue_url", "author_association")) and
+         latest.get("issue_url") == "https://api.github.com/repos/" + REPO + "/issues/" + str(number), "LIVE_GO")
+    rows = get(api, REPO, "/actions/workflows/pages-security-gate.yml/runs?head_sha=" + q["control"] + "&event=push&per_page=100")
+    need(rows.get("total_count") == len(rows.get("workflow_runs", [])) <= 100, "MAIN_CHECK_INVENTORY")
+    matches = [r for r in rows["workflow_runs"] if r.get("head_sha") == q["control"] and r.get("head_branch") == "main" and
+               r.get("event") == "push" and r.get("repository", {}).get("id") == RID and r.get("status") == "completed" and
+               r.get("conclusion") == "success" and r.get("run_attempt") == 1]
+    need(len(matches) == 1, "MAIN_SECURITY_REQUIRED")
+    j = get(api, REPO, "/actions/runs/" + str(matches[0]["id"]) + "/attempts/1/jobs?per_page=100")
+    need(any(x.get("name") == pages.SECURITY_CHECK and x.get("conclusion") == "success" and
+         any(t.get("name") == "Check Pages reserved environment and entire workflow estate" and t.get("conclusion") == "success" for t in x.get("steps", []))
+         for x in j.get("jobs", [])), "MAIN_SECURITY_JOB")
+    rid = int(os.environ["GITHUB_RUN_ID"])
+    run = get(api, REPO, "/actions/runs/" + str(rid))
+    title = "VF Shared Publisher comment-" + str(c["id"])
+    need(run.get("id") == rid and run.get("repository", {}).get("id") == RID and run.get("event") == "issue_comment" and
+         run.get("head_branch") == "main" and run.get("head_sha") == q["control"] and run.get("run_attempt") == 1 and
+         run.get("display_title") == title and owner(run.get("actor", {})) and owner(run.get("triggering_actor", {})) and
+         run.get("path", "").split("@")[0] == ".github/workflows/" + WORKFLOW, "RUN_IDENTITY")
+    inv = get(api, REPO, "/actions/workflows/" + WORKFLOW + "/runs?" +
+              urllib.parse.urlencode({"event": "issue_comment", "created": ">=" + c["created_at"], "per_page": 100}))
+    need(inv.get("total_count") == len(inv.get("workflow_runs", [])) <= 100 and
+         [x.get("id") for x in inv["workflow_runs"] if x.get("display_title") == title] == [rid], "SINGLE_GO_RUN")
+
+
+def absent(api, repo, tag):
+    need(get(api, repo, "/git/ref/tags/" + tag, missing=True) is None and
+         get(api, repo, "/releases/tags/" + tag, missing=True) is None, "TAG_RELEASE_EXISTS")
+    for page in range(1, 51):
+        rows = get(api, repo, "/releases?per_page=100&page=" + str(page))
+        need(isinstance(rows, list) and len(rows) <= 100 and all(r.get("tag_name") != tag for r in rows), "EXISTING_RELEASE_OR_DRAFT")
+        if len(rows) < 100:
+            return
+    raise ValueError("RELEASE_INVENTORY_LIMIT")
+
+
+def check_bytes(raw, a):
+    need(len(raw) == a["bytes"] and sha(raw) == a["sha256"], "ASSET_BYTES")
+
+
+def asset_receipt(a, name, spec, aid=None):
+    need(a.get("name") == name and pos(a.get("id")) and (aid is None or a["id"] == aid) and
+         a.get("state") == "uploaded" and a.get("size") == spec["bytes"] and
+         a.get("digest") == "sha256:" + spec["sha256"], "REMOTE_ASSET_METADATA")
+    return a["id"]
+
+
+def release_identity(rel, tag, source, draft, rid=None):
+    need(pos(rel.get("id")) and (rid is None or rel["id"] == rid) and rel.get("tag_name") == tag and
+         rel.get("target_commitish") == source and rel.get("draft") is draft and rel.get("prerelease") is False, "RELEASE_IDENTITY")
+
+
+def tag_identity(api, repo, tag, source):
+    t = get(api, repo, "/git/ref/tags/" + tag)
+    need(t.get("object", {}).get("type") == "commit" and t["object"].get("sha") == source, "TAG_IDENTITY")
+
+
+def exact_assets(rel, specs, ids):
+    rows = rel.get("assets", [])
+    need(len(rows) == len(specs) == len(ids) and {x.get("name") for x in rows} == set(specs) == set(ids) and len(set(ids.values())) == len(ids), "EXACT_ASSET_SET")
+    for a in rows:
+        name = a["name"]
+        asset_receipt(a, name, specs[name], ids[name])
+
+
+def remote_bytes(api, repo, aid, spec):
+    b = get(api, repo, "/releases/assets/" + str(aid), binary=True)
+    check_bytes(b, spec)
+    return b
+
+
+def write_private(path, raw):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+
+
+def local_file(root, name):
+    p = root / name
+    need(p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1, "STAGED_FILE")
+    return p.read_bytes()
+
+
+def stage(api, q, root):
+    repo = gov_owning(api, q)
+    proof_refs(api, q, repo)
+    absent(api, repo, "v" + q["version"])
+    for name, a in assets(q).items():
+        write_private(root / name, read_blob(api, repo, q["hold_tree"], a))
+    main_is(api, GOV, q["gov"])
+    main_is(api, repo, q["source"])
+    write_private(root / "verified.json", json.dumps(q, sort_keys=True).encode())
+    print("SHARED_PUBLISHER_ORIGINALS=PASS;ASSETS=" + str(len(q["assets"])))
+
+
+def staged(q, root):
+    need(load(local_file(root, "verified.json")) == q, "VERIFIED_MARKER")
+    for name, a in assets(q).items():
+        raw = local_file(root, name)
+        check_bytes(raw, a)
+        need(blob(raw) == a["blob"], "STAGED_BLOB")
+
+
+def publish(api, q, root):
+    staged(q, root)
+    repo = scope(api, q["project"], write=True)
+    main_is(api, repo, q["source"])
+    commit_tree(api, repo, q["source"], q["tree"])
+    tag = "v" + q["version"]
+    absent(api, repo, tag)
+    specs = assets(q)
+    notes = (q["project"] + " " + tag + "\n\nSource: " + q["source"] + "\nTree: " + q["tree"] +
+             "\nPrivate Hold: " + q["hold"] + "\n\n" +
+             "\n".join(n + "  " + str(a["bytes"]) + " bytes  " + a["sha256"] for n,a in sorted(specs.items())) +
+             "\n\nReviewed originals. Distribution and Production remain separate.")
+    rel = get(api, repo, "/releases", method="POST", data={"tag_name": tag, "target_commitish": q["source"],
+          "name": q["project"] + " " + tag, "body": notes, "draft": True, "prerelease": False, "make_latest": "true"})
+    release_identity(rel, tag, q["source"], True)
+    rid = rel["id"]
+    print("SHARED_PUBLISHER_DRAFT=" + str(rid), flush=True)
+    if get(api, repo, "/git/ref/tags/" + tag, missing=True) is None:
+        get(api, repo, "/git/refs", method="POST", data={"ref": "refs/tags/" + tag, "sha": q["source"]})
+    tag_identity(api, repo, tag, q["source"])
+    ids = {}
+    for name, a in sorted(specs.items()):
+        raw = local_file(root, name)
+        check_bytes(raw, a)
+        ids[name] = asset_receipt(api.upload(repo, rid, name, raw), name, a)
+        print("SHARED_PUBLISHER_UPLOADED_ASSET_ID=" + str(ids[name]), flush=True)
+    draft = get(api, repo, "/releases/" + str(rid))
+    release_identity(draft, tag, q["source"], True, rid)
+    exact_assets(draft, specs, ids)
+    tag_identity(api, repo, tag, q["source"])
+    main_is(api, repo, q["source"])
+    final = get(api, repo, "/releases/" + str(rid), method="PATCH",
+                data={"draft": False, "make_latest": "true", "target_commitish": q["source"]})
+    release_identity(final, tag, q["source"], False, rid)
+    exact_assets(final, specs, ids)
+    write_private(root / "issued.json", json.dumps({"release": rid, "assets": ids}).encode())
+    print("SHARED_PUBLISHER_RELEASE=" + str(rid), flush=True)
+
+
+def readback(api, q, root):
+    staged(q, root)
+    repo = scope(api, q["project"])
+    tag = "v" + q["version"]
+    receipt = load(local_file(root, "issued.json"))
+    need(set(receipt) == {"release", "assets"}, "ISSUED_RECEIPT")
+    tag_identity(api, repo, tag, q["source"])
+    commit_tree(api, repo, q["source"], q["tree"])
+    rel = get(api, repo, "/releases/tags/" + tag)
+    release_identity(rel, tag, q["source"], False, receipt["release"])
+    specs, ids = assets(q), receipt["assets"]
+    exact_assets(rel, specs, ids)
+    for name, a in sorted(specs.items()):
+        b = remote_bytes(api, repo, ids[name], a)
+        need(b == local_file(root, name), "REMOTE_ORIGINAL_BYTES")
+        print("SHARED_PUBLISHER_REMOTE_ASSET=PASS;RELEASE=" + str(rel["id"]) +
+              ";ASSET=" + str(ids[name]) + ";BYTES=" + str(len(b)) + ";SHA256=" + a["sha256"])
+    print("SHARED_PUBLISHER_FORMAL_RELEASE=PASS;ASSETS=" + str(len(specs)))
+
+
+def cli(phase):
+    os.umask(0o077)
+    q, c, number = context(load(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()), os.environ)
+    api = API()
+    run = os.environ["GITHUB_RUN_ID"]
+    need(match(r"[1-9][0-9]*", run), "RUN_ID")
+    root = Path(os.environ["RUNNER_TEMP"]) / ("vf-shared-publisher-" + run)
+    mark = {"run": run, "comment": c["id"], "request": q}
+    if phase == "admit":
+        live_admit(api, q, c, number)
+        root.mkdir(mode=0o700, exist_ok=False)
+        write_private(root / "admitted.json", json.dumps(mark).encode())
+    else:
+        need(root.is_dir() and not root.is_symlink() and load(local_file(root, "admitted.json")) == mark, "ADMISSION_MARKER")
+        if phase == "verify":
+            stage(api, q, root)
+        elif phase == "authority-recheck":
+            gov_owning(api, q)
+            staged(q, root)
+        elif phase == "recheck":
+            live_admit(api, q, c, number)
+            staged(q, root)
+        elif phase == "issue":
+            publish(api, q, root)
+        elif phase == "readback":
+            readback(api, q, root)
+        else:
+            raise ValueError("PHASE")
+    print("SHARED_PUBLISHER_PHASE=PASS;PHASE=" + phase)
+
+
+if __name__ == "__main__":
+    try:
+        need(len(sys.argv) == 2, "PHASE")
+        cli(sys.argv[1])
+    except Exception as e:
+        reason = str(e) if isinstance(e, ValueError) else type(e).__name__
+        print("SHARED_PUBLISHER_STOP=" + (reason if match(r"[A-Za-z0-9_]{1,100}", reason) else "CONTROL_FAILURE"))
+        sys.exit(1)
