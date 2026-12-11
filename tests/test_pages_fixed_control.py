@@ -84,6 +84,77 @@ class FixedControlTest(unittest.TestCase):
         self.assertEqual(runtime.web01_fixed_marker(q),"S03_PAGES_SHARED_MAIN=YES")
         with self.assertRaises(ValueError):runtime.web01_fixed_marker({**q,"fixed_kind":"sync"})
 
+    def test_shared_main_requires_live_exact_protected_source_and_security_job(self):
+        from unittest.mock import patch
+        branch={"protected":True,"commit":{"sha":SHA},"protection":{"enabled":True,
+                "required_status_checks":{"enforcement_level":"everyone","contexts":[runtime.SECURITY_CHECK],
+                "checks":[{"context":runtime.SECURITY_CHECK,"app_id":15368}]}}}
+        commit={"sha":SHA,"tree":{"sha":"b"*40}}
+        run={"id":123,"head_sha":SHA,"head_branch":"main","event":"push",
+             "status":"completed","conclusion":"success","repository":{"id":REPO_ID},"run_attempt":1}
+        inventory={"total_count":1,"workflow_runs":[run]}
+        job={"jobs":[{"name":runtime.SECURITY_CHECK,"conclusion":"success","steps":[
+             {"name":"Check Pages reserved environment and entire workflow estate","conclusion":"success"}]}]}
+        with patch.object(runtime,"gh",side_effect=[branch,commit,inventory,job]):
+            self.assertEqual(shared_control_identity(SHA),"b"*40)
+        for bad in ({**branch,"protected":False},{**branch,"commit":{"sha":"c"*40}}):
+            with patch.object(runtime,"gh",return_value=bad),self.assertRaises(ValueError):
+                shared_control_identity(SHA)
+        for bad in ({**run,"conclusion":"failure"},{**run,"head_branch":"other"},{**run,"head_sha":"c"*40}):
+            with patch.object(runtime,"gh",side_effect=[branch,commit,{"total_count":1,"workflow_runs":[bad]}]),self.assertRaises(ValueError):
+                shared_control_identity(SHA)
+        with patch.object(runtime,"gh",side_effect=[branch,commit,inventory,{"jobs":[]}]),self.assertRaises(ValueError):
+            shared_control_identity(SHA)
+
+    def test_third_and_fourth_configured_sites_share_the_same_route(self):
+        import json, tempfile, hashlib, zipfile
+        from unittest.mock import patch
+        from contextlib import ExitStack
+        from scripts import pages_contract as contract, pages_fixed_control as control, pages_release_admission as admission, pages_readonly_target as readonly
+        raw=json.loads((Path(__file__).resolve().parents[1]/"ops/pages/targets.json").read_text())
+        # Synthetic targets ONLY; never written into the live registry or Provider.
+        for sid in ("docs-test","status-test"):
+            row={**raw["sites"][1],"target":"SITE_"+sid.replace("-","_").upper(),
+                 "site_id":sid,"pages_project":"vf-"+sid,"custom_domain":sid+".example.com",
+                 "source_dir":"sites/"+sid+"/source","profile":"static"}
+            raw["sites"].append(row)
+        registry=contract.load_site_config(json.dumps(raw))
+        bindings=contract.site_bindings(registry)
+        self.assertEqual(len(registry),4)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(contract,"SITE_CONFIG",registry))
+            for m in (contract,control,admission,readonly,runtime):
+                stack.enter_context(patch.object(m,"WEB01_SITES",bindings))
+            stack.enter_context(patch.object(readonly,"TARGETS",{**readonly.TARGETS,**{k:v[1] for k,v in bindings.items()}}))
+            for target in ("W01_APP","W01_DEV","SITE_DOCS_TEST","SITE_STATUS_TEST"):
+                probe=parse(f"{PREFIX} STATIC-PROBE TARGET={target} GOV={SHA} OWNING={SHA} CONTROL={SHA}")[1]
+                self.assertEqual(selected_tag(probe),DIRECT_BRANCH)
+                self.assertEqual(probe["pages_project"],registry[target]["pages_project"])
+            for target in ("SITE_DOCS_TEST","SITE_STATUS_TEST"):
+                q=contract.web01_site_binding(target,"0.1.0")
+                q.update(source=SHA,tree="b"*40,delivery_mode="retained-static",hold="c"*40)
+                files={"index.html":b'<meta name="robots" content="noindex">public site',
+                       "robots.txt":b"User-agent: *\nDisallow: /",
+                       "_headers":b"Content-Security-Policy: default-src 'self'\nX-Content-Type-Options: nosniff\nX-Robots-Tag: noindex",
+                       "release.json":json.dumps({"site_id":q["site_id"],"version":q["version"],"status":"formal-eligible"}).encode()}
+                with tempfile.TemporaryDirectory() as tmp:
+                    archive=Path(tmp)/"site.zip"
+                    with zipfile.ZipFile(archive,"w") as z:
+                        for n,data in files.items():z.writestr(n,data)
+                    q.update(bytes=str(archive.stat().st_size),sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),version="0.1.0")
+                    self.assertEqual(admission.checked_site(q,archive),files)
+                    other="SITE_STATUS_TEST" if target=="SITE_DOCS_TEST" else "SITE_DOCS_TEST"
+                    crossed={**q,**contract.web01_site_binding(other,"0.1.0")}
+                    with self.assertRaises(ValueError):admission.checked_site(crossed,archive)
+                    self.assertFalse(admission.allowed_path(target,"../secret.txt"))
+                    self.assertFalse(admission.allowed_path(target,"assets/private-key.json"))
+            for value in ("D01","W01","UNREGISTERED"):
+                with self.assertRaises(ValueError):parse(f"{PREFIX} STATIC-PROBE TARGET={value} GOV={SHA} OWNING={SHA} CONTROL={SHA}")
+        for change in ({"pages_project":"vf-app"},{"custom_domain":"dev.lanlihong.com"},{"repository_id":1},{"source_dir":"../private"},{"pages_project":"vf-ui"}):
+            bad=json.loads(json.dumps(raw))
+            bad["sites"][-1].update(change)
+            with self.assertRaises(ValueError):contract.load_site_config(json.dumps(bad))
+
     def test_tag_rules(self):
         stable_ruleset(rule())
         for patch in ({"enforcement":"disabled"},{"bypass_actors":[{"actor_id":1}]},

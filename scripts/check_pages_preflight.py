@@ -15,8 +15,8 @@ import yaml
 RESERVED = ("cloudflare-pages-production", "cloudflare_account_id", "cloudflare_api_token")
 # Exact reviewed dedicated workflow Git blobs. Candidate lint is not independent
 # merge review; protected Environment Owner review remains the independent barrier.
-DEDICATED = {"pages-owner-deploy.yml": "f8ecea0f1f3405cf9893c45ec041c5f4c3c824f0",
-             "pages-readonly-probe.yml": "a53a0eb6550bbf0a6758c6761ced2a25e71a6b05",
+DEDICATED = {"pages-owner-deploy.yml": "3bb64f2c0459f14e574d526dea5f032d1ee7167d",
+             "pages-readonly-probe.yml": "efb2da752604b9cadb329ff35e2d45af035362f0",
              "pages-fixed-control.yml": "145dca6611b5cd5df6932c686e8fbf35790d9f22"}
 # Support direct execution by existing CI as well as module imports.
 if __package__ in (None, ''):

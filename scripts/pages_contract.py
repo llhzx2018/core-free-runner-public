@@ -56,7 +56,7 @@ def load_site_config(raw):
         need(match(row["source_dir"],r"sites/"+re.escape(sid)+r"/(?:source|portal)")
              and match(row["gov_policy"],r"projects/current/[A-Za-z0-9_]+/02_CURRENT\.md")
              and match(row["hold_prefix"],r"[A-Z][A-Z0-9]{1,15}")
-             and match(row["verifier"],r"tests/[A-Za-z0-9_-]+\.mjs")
+             and match(row["verifier"],r"tests/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.mjs")
              and (row["native_workflow"] is None or match(row["native_workflow"],r"[A-Za-z0-9_-]+\.yml"))
              and row["profile"] in ("catalog","compiled","static")
              and row["sync_policy"] in ("manual-reviewed-catalog","release-only")
