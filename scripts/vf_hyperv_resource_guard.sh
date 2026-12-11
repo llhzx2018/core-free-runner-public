@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Owner maintenance only. No new service/runner, no network or product changes.
+# Owner maintenance only. Scoped guard preparation never registers a runner.
+# Historical apply/rollback remains four-service only; no network or product changes.
 # Apply on the dedicated VF Hyper-V test VM after pausing new job requests.
 set -Eeuo pipefail
 umask 077
@@ -28,6 +29,117 @@ idle() {
  tickets=$(find "$queue" -maxdepth 1 -name '*.json' -print -quit) || return 1
  [[ -z "$tickets" ]]
 }
+# One shared profile for the original installation and subsequent scoped additions.
+runner_profile() {
+ cat <<'UNIT'
+[Service]
+Slice=vftest.slice
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUQuota=800%
+MemoryHigh=10G
+MemoryMax=12G
+MemorySwapMax=1G
+TasksMax=768
+KillMode=control-group
+SendSIGKILL=yes
+TimeoutStopSec=30s
+OOMPolicy=kill
+Restart=no
+UNIT
+}
+aggregate_readback() {
+ local cg=/sys/fs/cgroup/vftest.slice
+ [[ -f /sys/fs/cgroup/cgroup.controllers ]] &&
+ systemctl is-active --quiet vftest.slice &&
+ [[ "$(cat "$cg/memory.max")" == 17179869184 &&
+    "$(cat "$cg/memory.high")" == 15032385536 &&
+    "$(cat "$cg/memory.swap.max")" == 2147483648 &&
+    "$(cat "$cg/pids.max")" == 2048 &&
+    "$(cat "$cg/cpu.max")" == "900000 100000" ]]
+}
+new_unit_scope() {
+ local mode="$1" unit="$2" dir cfg cg prop value actual
+ # Existing physical names are reserved even after a repository rename.
+ [[ "$unit" =~ ^actions\.runner\.llhzx2018-[a-z0-9][a-z0-9._-]{1,70}\.VF-[A-Z][0-9]{2}(-C[0-9]{2})?-HyperV\.service$ ]] ||
+   { echo REFUSED_NEW_UNIT_IDENTITY; return 2; }
+ [[ ! "$unit" =~ \.VF-(P01|P02|P07|P08)-HyperV\.service$ ]] ||
+   { echo REFUSED_EXISTING_RUNNER; return 2; }
+ need test -f "$lock"
+ need test ! -L "$lock"
+ need test "$(stat -c '%U %a %h' "$lock")" = "victor 600 1"
+ need aggregate_readback
+ need systemctl is-active --quiet docker.service
+ need test "$(d info --format '{{.CgroupDriver}}/{{.CgroupVersion}}')" = systemd/2
+ need python3 -c 'import json; assert json.load(open("/etc/docker/daemon.json"))["cgroup-parent"] == "vftest.slice"'
+ cfg=$(dropin "$unit")
+ dir=$(dirname "$cfg")
+ if [[ "$mode" == prepare-new ]]; then
+   # Caller has already acquired the existing maintenance lock and paused
+   # intake; this mode neither starts a service nor touches existing units.
+   need idle
+   need test "$(systemctl show "$unit" -p LoadState --value || true)" = not-found
+   need test ! -e "$dir"
+   need test ! -L "$dir"
+   need test "$(stat -c '%u:%a' /etc/systemd/system)" = 0:755
+   mkdir -m 0755 -- "$dir"
+   ( set -o noclobber; runner_profile > "$cfg" )
+   chmod 0644 "$cfg"
+   echo "VF_NEW_RUNNER_GUARD_PREPARED:$unit"
+   return 0
+ fi
+ need test -d "$dir"
+ need test ! -L "$dir"
+ need test "$(stat -c '%u:%a' "$dir")" = 0:755
+ need test -f "$cfg"
+ need test ! -L "$cfg"
+ need test "$(stat -c '%u:%a:%h' "$cfg")" = 0:644:1
+ need cmp -s "$cfg" <(runner_profile)
+ need test "$(systemctl show "$unit" -p LoadState --value)" = loaded
+ need test "$(systemctl show "$unit" -p User --value)" = victor
+ for prop in Slice MemoryHigh MemoryMax MemorySwapMax TasksMax KillMode SendSIGKILL OOMPolicy Restart TimeoutStopUSec CPUQuotaPerSecUSec; do
+   case "$prop" in
+     Slice) value=vftest.slice;; MemoryHigh) value=10737418240;; MemoryMax) value=12884901888;;
+     MemorySwapMax) value=1073741824;; TasksMax) value=768;; KillMode) value=control-group;;
+     SendSIGKILL) value=yes;; OOMPolicy) value=kill;; Restart) value=no;; TimeoutStopUSec) value=30s;;
+     CPUQuotaPerSecUSec) value=8s;;
+   esac
+   actual=$(systemctl show "$unit" -p "$prop" --value)
+   need test "$actual" = "$value"
+ done
+ if [[ "$mode" == verify-new-config ]]; then
+   need test "$(systemctl show "$unit" -p MainPID --value)" = 0
+   echo "VF_NEW_RUNNER_CONFIG_VERIFIED:$unit"
+   return 0
+ fi
+ need systemctl is-active --quiet "$unit"
+ cg=$(systemctl show "$unit" -p ControlGroup --value)
+ need test "$cg" = "/vftest.slice/$unit"
+ cg="/sys/fs/cgroup$cg"
+ need test "$(cat "$cg/memory.max")" = 12884901888
+ need test "$(cat "$cg/memory.high")" = 10737418240
+ need test "$(cat "$cg/memory.swap.max")" = 1073741824
+ need test "$(cat "$cg/pids.max")" = 768
+ need test "$(cat "$cg/cpu.max")" = "800000 100000"
+ echo "VF_NEW_RUNNER_CGROUP_VERIFIED:$unit"
+}
+# New-unit paths never enter the historical four-service apply/rollback.
+case "${1:-apply}" in
+ prepare-new|verify-new-config|verify-new)
+   [[ $# == 2 ]] || { echo REFUSED_ARGUMENTS; exit 2; }
+   new_unit_scope "$1" "$2"
+   exit $?
+   ;;
+esac
+# The legacy global operation is incompatible with additional protected units.
+# Preserve the aggregate slice rather than removing it under a new service.
+for cfg in /etc/systemd/system/actions.runner.llhzx2018-*.service.d/90-vf-resource-guard.conf; do
+ [[ -e "$cfg" || -L "$cfg" ]] || continue
+ known=0
+ for u in "${units[@]}"; do [[ "$cfg" == "$(dropin "$u")" ]] && known=1; done
+ [[ "$known" == 1 ]] || { echo REFUSED_ADDITIONAL_PROTECTED_UNIT; exit 2; }
+done
 rollback_idle() {
  local tickets
  if systemctl is-active --quiet docker.service; then idle; return; fi
@@ -160,23 +272,7 @@ UNIT
 chmod 0644 "$slice"
 for u in "${units[@]}"; do
  mkdir -p "$(dirname "$(dropin "$u")")"
- cat > "$(dropin "$u")" <<'UNIT'
-[Service]
-Slice=vftest.slice
-CPUAccounting=yes
-MemoryAccounting=yes
-TasksAccounting=yes
-CPUQuota=800%
-MemoryHigh=10G
-MemoryMax=12G
-MemorySwapMax=1G
-TasksMax=768
-KillMode=control-group
-SendSIGKILL=yes
-TimeoutStopSec=30s
-OOMPolicy=kill
-Restart=no
-UNIT
+ runner_profile > "$(dropin "$u")"
  chmod 0644 "$(dropin "$u")"
 done
 install -m 0600 "$backup/daemon.next" "$daemon"
