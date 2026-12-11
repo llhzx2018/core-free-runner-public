@@ -224,3 +224,91 @@ class Web01ExecutionTest(unittest.TestCase):
             q["project_sha256"]=r.project_identity(project)
             with self.assertRaises(ValueError): r.deploy()
             call.assert_not_called()
+
+
+class RetainedBlobReadTest(unittest.TestCase):
+    def test_small_file_and_large_blob_are_exact_and_single_route(self):
+        import base64
+        import hashlib
+        from unittest.mock import patch, call
+        from scripts import pages_runtime as r
+        repo = "repos/llhzx2018/site-web"
+        path = "fixture.zip"
+        ref = "a" * 40
+        api = repo + "/contents/" + path + "?ref=" + ref
+        for raw in (b"", b"small", b"PK" + b"x" * 1347490):
+            sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+            payload = dict(sha=sha, size=len(raw), encoding="base64",
+                           content=base64.encodebytes(raw).decode("ascii"))
+            large = len(raw) > 1048576
+            meta = {**payload, "type": "file"}
+            if large:
+                meta.update(encoding="none", content="")
+            with self.subTest(size=len(raw)), patch.object(r, "repo_path", return_value=repo), \
+                 patch.object(r, "gh", side_effect=[meta, payload] if large else [meta]) as gh:
+                self.assertEqual(r.raw_file("llhzx2018/site-web", path, ref), raw)
+                expected = [call(api)]
+                if large:
+                    expected.append(call(repo + "/git/blobs/" + sha, label="GITHUB_BLOB_READ"))
+                self.assertEqual(gh.call_args_list, expected)
+
+    def test_blob_failure_never_retries_or_changes_route(self):
+        from unittest.mock import patch
+        from scripts import pages_runtime as r
+        meta = dict(type="file", sha="b"*40, size=1347492, encoding="none", content="")
+        with patch.object(r, "repo_path", return_value="repos/llhzx2018/site-web"), \
+             patch.object(r, "gh", side_effect=[meta, ValueError("GITHUB_BLOB_READ_FAILED")]) as gh:
+            with self.assertRaisesRegex(ValueError, "GITHUB_BLOB_READ_FAILED"):
+                r.raw_file("llhzx2018/site-web", "fixture.zip", "a"*40)
+            self.assertEqual(gh.call_count, 2)
+        with patch.object(r, "repo_path", return_value="repos/llhzx2018/site-web"), \
+             patch.object(r, "gh", side_effect=ValueError("GITHUB_READ_FAILED")) as gh:
+            with self.assertRaisesRegex(ValueError, "GITHUB_READ_FAILED"):
+                r.raw_file("llhzx2018/site-web", "fixture.zip", "a"*40)
+            self.assertEqual(gh.call_count, 1)
+
+    def test_invalid_blob_size_encoding_and_identity_are_denied(self):
+        import base64
+        import hashlib
+        from unittest.mock import patch
+        from scripts import pages_runtime as r
+        raw = b"x" * 1347492
+        sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        meta = dict(type="file", sha=sha, size=len(raw), encoding="none", content="")
+        good = dict(sha=sha, size=len(raw), encoding="base64",
+                    content=base64.b64encode(raw).decode())
+        for change, error in (
+            ({"sha": "b"*40}, "REPOSITORY_FILE_BLOB_METADATA"),
+            ({"size": len(raw)+1}, "REPOSITORY_FILE_BLOB_METADATA"),
+            ({"encoding": "none"}, "REPOSITORY_FILE_ENCODING"),
+            ({"content": "@@@"}, "REPOSITORY_FILE_ENCODING"),
+            ({"content": "eA=="}, "REPOSITORY_FILE_SIZE"),
+            ({"content": base64.b64encode(b"y"*len(raw)).decode()}, "REPOSITORY_FILE_BLOB"),
+        ):
+            with self.subTest(error=error), patch.object(r, "repo_path", return_value="repos/llhzx2018/site-web"), \
+                 patch.object(r, "gh", side_effect=[meta, {**good, **change}]) as gh:
+                with self.assertRaisesRegex(ValueError, error):
+                    r.raw_file("llhzx2018/site-web", "fixture.zip", "a"*40)
+                self.assertEqual(gh.call_count, 2)
+
+    def test_command_diagnostics_are_bounded_and_fail_closed(self):
+        import contextlib
+        import io
+        import subprocess
+        from unittest.mock import patch
+        from scripts import pages_runtime as r
+        for stderr, status, kind in (
+            (b"gh: forbidden (HTTP 403) private-response", "403", "HTTP_RESPONSE"),
+            (b"HTTP/2 404 private-response", "404", "HTTP_RESPONSE"),
+            (b"dial tcp: i/o timeout private-response", "UNKNOWN", "TRANSPORT"),
+            (b"unknown flag: private-response", "UNKNOWN", "CLI_ARGUMENT"),
+            (b"private-response", "UNKNOWN", "UNCLASSIFIED"),
+        ):
+            with self.subTest(kind=kind), patch.object(r.subprocess, "run",
+                  return_value=subprocess.CompletedProcess([], 1, b"private-body", stderr)) as run:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaisesRegex(ValueError, "GITHUB_BLOB_READ_FAILED"):
+                    r.command("GITHUB_BLOB_READ", ["gh", "api", "fixture"])
+                self.assertEqual(out.getvalue(), "GITHUB_BLOB_READ_DENIED;HTTP="+status+
+                                 ";KIND="+kind+";EXIT=1\n")
+                self.assertEqual(run.call_count, 1)
