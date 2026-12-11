@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from scripts import pages_runtime as runtime
-from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, WEB01_SITES, owner, require, parse_request, parse_web01_fixed_request, web01_site_binding
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, WEB01_SITES, owner, require, parse_request, parse_web01_fixed_request, parse_direct_static_request, web01_site_binding
 
 TAG = "vf-pages-control-v5"
 REF = "refs/tags/" + TAG
@@ -32,7 +32,10 @@ MANUAL_TAG = "vf-pages-control-app-manual-v1"
 MANUAL_REF = "refs/tags/" + MANUAL_TAG
 MANUAL_RULESET = "VF Pages APP manual control lock v1"
 MANUAL_WORKFLOW = "pages-app-sync.yml"
-RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET, PREVIOUS_TAG: PREVIOUS_RULESET, V4_TAG: V4_RULESET, MANUAL_TAG: MANUAL_RULESET}
+DIRECT_TAG = "vf-pages-control-dev-static-v1"
+DIRECT_REF = "refs/tags/" + DIRECT_TAG
+DIRECT_RULESET = "VF Pages DEV static control lock v1"
+RULESETS = {TAG: RULESET, LEGACY_TAG: LEGACY_RULESET, PREVIOUS_TAG: PREVIOUS_RULESET, V4_TAG: V4_RULESET, MANUAL_TAG: MANUAL_RULESET, DIRECT_TAG: DIRECT_RULESET}
 WORKFLOW = "pages-fixed-control.yml"
 PREFIX = "VF-S03-PAGES-FIXED-V1"
 BOT, BOT_ID = "github-actions[bot]", 41898282
@@ -46,9 +49,19 @@ def parse(body):
         match = re.fullmatch(r"(.+) PROBE=([1-9][0-9]{0,19})", body)
         require(match is not None, "FIXED_PROBE_RUN_REQUIRED")
         body = "VF-S03-PAGES-V1" + match[1][len(PREFIX):]
-        q = (parse_web01_fixed_request(body) if body.startswith(tuple("VF-S03-PAGES-V1 TARGET=" + t + " " for t in WEB01_SITES)) else parse_request(body))
+        if " HOLD=" in body:
+            q = parse_direct_static_request(body)
+        else:
+            q = (parse_web01_fixed_request(body) if body.startswith(tuple("VF-S03-PAGES-V1 TARGET=" + t + " " for t in WEB01_SITES)) else parse_request(body))
         q["probe_run"] = int(match[2])
         return "deploy", q
+    direct = re.fullmatch(rf"{PREFIX} STATIC-PROBE TARGET=W01_DEV GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
+    if direct:
+        b = web01_site_binding("W01_DEV", "0.0.0")
+        q = dict(zip(("gov","owning","control"), direct.groups()))
+        q.update({k:b[k] for k in ("target","site_id","repository","repository_id","pages_project")})
+        q["delivery_mode"] = "retained-static"
+        return "probe", q
     m = re.fullmatch(rf"{PREFIX} (ADMIT|PROBE|SYNC) TARGET=(D01|W01|W01_APP|W01_DEV) GOV=({HEX}) OWNING=({HEX}) CONTROL=({HEX})", body)
     require(m is not None, "FIXED_REQUEST")
     q = dict(zip(("target", "gov", "owning", "control"), m.groups()[1:]))
@@ -79,6 +92,10 @@ def selected_tag(q):
     # Never try the other tag after a failed permission or identity check.
     require((q.get("target") in TARGETS or q.get("target") in WEB01_SITES) and isinstance(q.get("control"), str)
             and re.fullmatch(HEX, q["control"]), "FIXED_CONTROL_SELECTION")
+    if q.get("delivery_mode") == "retained-static":
+        require(q["target"] == "W01_DEV" and q["control"] not in
+                (LEGACY_SOURCE, PREVIOUS_SOURCE, V4_SOURCE, V5_SOURCE), "DIRECT_STATIC_CONTROL")
+        return DIRECT_TAG
     if q["control"] == LEGACY_SOURCE:
         require(q["target"] in TARGETS, "LEGACY_CONTROL_TARGET")
         return LEGACY_TAG
@@ -115,6 +132,9 @@ def control_identity(sha, tag=TAG):
         require(sha == V4_SOURCE, "FIXED_V4_SOURCE")
     if tag == TAG:
         require(sha not in (LEGACY_SOURCE, PREVIOUS_SOURCE, V4_SOURCE), "FIXED_CONTROL_VERSION")
+    if tag == DIRECT_TAG:
+        require(sha not in (LEGACY_SOURCE, PREVIOUS_SOURCE, V4_SOURCE, V5_SOURCE),
+                "DIRECT_STATIC_CONTROL")
     branch = runtime.gh(BASE + "/branches/main")
     head = branch.get("commit", {}).get("sha")
     require(isinstance(head,str) and re.fullmatch(HEX,head), "MAIN_IDENTITY")
@@ -364,13 +384,19 @@ def child():
     if os.environ.get("GITHUB_REF")==MANUAL_REF:
         from scripts.pages_app_manual import manual_child
         return manual_child()
-    e=context("workflow_dispatch",REF,BOT)
+    ref = os.environ.get("GITHUB_REF")
+    require(ref in (REF, DIRECT_REF), "FIXED_CHILD_REF")
+    tag = DIRECT_TAG if ref == DIRECT_REF else TAG
+    e=context("workflow_dispatch",ref,BOT)
     inputs=json.loads(Path(e["GITHUB_EVENT_PATH"]).read_text()).get("inputs",{})
     require(set(inputs)=={"comment_id","router_run","kind","target"} and
             isinstance(inputs["router_run"],str) and re.fullmatch(r"[1-9][0-9]{0,19}",inputs["router_run"]) and
             isinstance(inputs["comment_id"],str) and re.fullmatch(r"0|[1-9][0-9]{0,19}",inputs["comment_id"]),
             "FIXED_DISPATCH_INPUT")
     id,router_id=int(inputs["comment_id"]),int(inputs["router_run"])
+    if tag == DIRECT_TAG:
+        require(id > 0 and inputs["target"] == "W01_DEV" and inputs["kind"] in ("probe","deploy"),
+                "DIRECT_STATIC_CHILD_SCOPE")
     if id==0:
         require(inputs["kind"]=="sync" and inputs["target"] in ("W01","W01_APP"),"HOURLY_INPUT")
         target=inputs["target"]
@@ -394,15 +420,15 @@ def child():
         return "sync",q,tree,id
     c,kind,q=live_comment(id)
     require(kind==inputs["kind"] and q["target"]==inputs["target"] and q["control"]==e["GITHUB_SHA"],"FIXED_REQUEST_BINDING")
-    require(selected_tag(q) == TAG, "FIXED_CONTROL_TARGET")
-    tree=control_identity(q["control"])
+    require(selected_tag(q) == tag, "FIXED_CONTROL_TARGET")
+    tree=control_identity(q["control"], tag)
     require(runtime.command("FIXED_LOCAL_TREE",["git","rev-parse","HEAD^{tree}"]).decode().strip()==tree,"FIXED_LOCAL_TREE")
     router=runtime.gh(BASE+"/actions/runs/"+str(router_id))
     run_identity(router,router_id,"issue_comment","main",router_title(id),OWNER,OWNER_ID)
     runtime.require_ancestor(REPO,q["control"],router["head_sha"])
     unique(inventory("issue_comment",c["created_at"]),router_id,router_title(id))
     run=int(e["GITHUB_RUN_ID"]); title=run_title(kind,q["target"],id)
-    run_identity(runtime.gh(BASE+"/actions/runs/"+str(run)),run,"workflow_dispatch",TAG,title,BOT,BOT_ID,q["control"])
+    run_identity(runtime.gh(BASE+"/actions/runs/"+str(run)),run,"workflow_dispatch",tag,title,BOT,BOT_ID,q["control"])
     unique(inventory("workflow_dispatch",c["created_at"]),run,title)
     latest,mode,new=live_comment(id)
     require((mode,new)==(kind,q) and all(latest.get(k)==c.get(k) for k in ("id","body","created_at","updated_at")),"LIVE_OWNER_REVOKED")
@@ -414,7 +440,7 @@ def require_probe(q):
     row=runtime.gh(BASE+"/actions/runs/"+str(id))
     m=re.fullmatch(PREFIX+" probe "+q["target"]+r" comment-([1-9][0-9]*)",row.get("display_title",""))
     require(m is not None and row.get("status")=="completed" and row.get("conclusion")=="success","FIXED_PROBE_RESULT")
-    run_identity(row,id,"workflow_dispatch",TAG,row["display_title"],BOT,BOT_ID,q["control"])
+    run_identity(row,id,"workflow_dispatch",selected_tag(q),row["display_title"],BOT,BOT_ID,q["control"])
     jobs=runtime.gh(BASE+"/actions/runs/"+str(id)+"/attempts/1/jobs?per_page=100")
     matched=[x for x in jobs.get("jobs",[]) if x.get("name")=="Fixed control provider GET-only" and x.get("conclusion")=="success"]
     require(len(matched)==1 and all(any(s.get("name")==n and s.get("conclusion")=="success" for s in matched[0].get("steps",[]))
@@ -422,7 +448,8 @@ def require_probe(q):
     if q["target"] in WEB01_SITES:
         _, mode, prior = live_comment(int(m[1]))
         require(mode == "probe" and all(prior.get(k) == q[k] for k in
-                    ("target", "gov", "owning", "control", "pages_project")),
+                    ("target", "gov", "owning", "control", "pages_project"))
+                and prior.get("delivery_mode") == q.get("delivery_mode"),
                 "WEB01_PROBE_AUTHORITY")
     print("FIXED_CONTROL_PROVIDER_GET=PASS;RUN="+str(id))
 
@@ -442,13 +469,15 @@ def intake():
     if kind=="deploy":
         for key in ("source","tree","owning"):
             runtime.put_output(key,q[key])
+        runtime.put_output("checkout_ref",q["owning"] if q.get("delivery_mode")=="retained-static" else q["source"])
     print("FIXED_OWNER_ADMISSION=PASS;MODE="+kind.upper())
 
 def private_authority():
     q=runtime.request()
     require(q.get("fixed_kind") in ("probe","deploy"),"PRIVATE_AUTHORITY_MODE")
     require(runtime.current(runtime.GOV)==q["gov"] and runtime.current(q["repository"])==q["owning"],"FIXED_AUTHORITY_DRIFT")
-    marker="S03_FIXED_PAGES_CONTROL="+q["control"]+":"+q["fixed_tree"]
+    marker=(runtime.web01_fixed_marker(q) if q["target"] in WEB01_SITES else
+            "S03_FIXED_PAGES_CONTROL="+q["control"]+":"+q["fixed_tree"])
     policy="projects/current/P09_VF_UI/02_CURRENT.md" if q["target"]=="D01" else "projects/current/P10_VF_App/02_CURRENT.md"
     require(marker in runtime.text_file(runtime.GOV,policy,q["gov"]).splitlines(),"FIXED_GOV_ADOPTION_REQUIRED")
     for path in ("docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"):

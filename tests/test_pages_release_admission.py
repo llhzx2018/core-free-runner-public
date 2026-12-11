@@ -117,8 +117,8 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
                     + " CONTROL=" + "c"*40)
             with self.assertRaises(ValueError):
                 parse_request(body)
-            self.assertEqual(parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=" + target +
-                                         " CONTROL=" + "a"*40)["target"], target)
+            with self.assertRaises(ValueError):
+                parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=" + target + " CONTROL=" + "a"*40)
             with tempfile.TemporaryDirectory() as tmp:
                 archive, q = self.archive(Path(tmp), {"index.html": b"fixture"})
                 with self.assertRaises(ValueError):
