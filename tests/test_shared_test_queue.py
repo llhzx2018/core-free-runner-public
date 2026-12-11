@@ -203,5 +203,103 @@ class QueueTest(unittest.TestCase):
         self.root.chmod(0o777)
         with self.assertRaises(InvalidTask): DurableQueue(self.db)
 
+class NewRunnerGuardTest(unittest.TestCase):
+    """Run only the new pure/fixture branches, never the host maintenance entry."""
+    def setUp(self):
+        self.script = SCRIPTS / "vf_hyperv_resource_guard.sh"
+        source = self.script.read_text(encoding="utf-8")
+        self.functions = source[source.index("runner_profile() {"):
+                                source.index("# New-unit paths never enter")]
+        self.assertIn("new_unit_scope() {", self.functions)
+
+    def test_shell_syntax_and_single_profile(self):
+        subprocess.run(["bash", "-n", str(self.script)], check=True, timeout=5)
+        result = subprocess.run(["bash", "-c", self.functions + "\nrunner_profile"],
+                                check=True, capture_output=True, text=True, timeout=5)
+        expected = ("[Service]\nSlice=vftest.slice\nCPUAccounting=yes\nMemoryAccounting=yes\n"
+                    "TasksAccounting=yes\nCPUQuota=800%\nMemoryHigh=10G\nMemoryMax=12G\n"
+                    "MemorySwapMax=1G\nTasksMax=768\nKillMode=control-group\nSendSIGKILL=yes\n"
+                    "TimeoutStopSec=30s\nOOMPolicy=kill\nRestart=no\n")
+        self.assertEqual(result.stdout, expected)
+        self.assertEqual(self.script.read_text().count(expected), 1)
+
+    def test_reserved_and_malformed_units_refused_before_host_access(self):
+        for unit, reason in (
+            ("actions.runner.llhzx2018-vf-doc.VF-P02-HyperV.service", "REFUSED_EXISTING_RUNNER"),
+            ("actions.runner.llhzx2018-app-start.VF-P01-HyperV.service", "REFUSED_EXISTING_RUNNER"),
+            ("actions.runner.llhzx2018-app-adops.VF-P08-HyperV.service", "REFUSED_EXISTING_RUNNER"),
+            ("../../untrusted.service", "REFUSED_NEW_UNIT_IDENTITY"),
+        ):
+            with self.subTest(unit=unit):
+                result = subprocess.run(
+                    ["bash", "-c", self.functions +
+                     '\nneed() { echo UNEXPECTED_HOST_ACCESS; exit 99; }\nnew_unit_scope prepare-new "$1"',
+                     "fixture", unit], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(reason, result.stdout)
+                self.assertNotIn("UNEXPECTED_HOST_ACCESS", result.stdout)
+
+    def test_new_unit_prepare_and_effective_config_drift_fixture(self):
+        # Explicit command fixtures; this is not a host/service/cgroup proof.
+        # No real systemctl, Docker, /etc or /sys mutation occurs here.
+        fixture = r'''
+set -Eeuo pipefail
+umask 077
+root="$1"
+bad="$2"
+lock="$root/lock"
+: > "$lock"
+need() { if ! "$@"; then echo REFUSED_FIXTURE; exit 2; fi; }
+dropin() { printf '%s/%s.d/90-vf-resource-guard.conf' "$root" "$1"; }
+aggregate_readback() { return 0; }
+idle() { return 0; }
+d() { printf 'systemd/2\n'; }
+python3() { return 0; }
+stat() {
+  case "$2" in
+    '%U %a %h') printf 'victor 600 1\n';;
+    '%u:%a') printf '0:755\n';;
+    '%u:%a:%h') printf '0:644:1\n';;
+    *) return 99;;
+  esac
+}
+stage=prepare
+systemctl() {
+  if [[ "$1" == is-active ]]; then return 0; fi
+  [[ "$1" == show && "$3" == -p ]] || return 99
+  case "$4" in
+    LoadState) if [[ "$stage" == prepare ]]; then echo not-found; else echo loaded; fi;;
+    User) echo victor;; Slice) echo vftest.slice;;
+    MemoryHigh) echo 10737418240;;
+    MemoryMax) if [[ "$bad" == yes ]]; then echo 0; else echo 12884901888; fi;;
+    MemorySwapMax) echo 1073741824;; TasksMax) echo 768;;
+    KillMode) echo control-group;; SendSIGKILL) echo yes;;
+    OOMPolicy) echo kill;; Restart) echo no;;
+    TimeoutStopUSec) echo 30s;; CPUQuotaPerSecUSec) echo 8s;;
+    MainPID) echo 0;; *) return 99;;
+  esac
+}
+unit=actions.runner.llhzx2018-app-start.VF-A01-HyperV.service
+new_unit_scope prepare-new "$unit"
+stage=config
+new_unit_scope verify-new-config "$unit"
+'''
+        for bad in ("no", "yes"):
+            with self.subTest(drift=bad), tempfile.TemporaryDirectory() as temp:
+                result = subprocess.run(["bash", "-c", self.functions + "\n" + fixture,
+                                         "fixture", temp, bad], capture_output=True,
+                                        text=True, timeout=5)
+                self.assertIn("VF_NEW_RUNNER_GUARD_PREPARED", result.stdout)
+                cfg = list(Path(temp).glob("*.service.d/90-vf-resource-guard.conf"))
+                self.assertEqual(len(cfg), 1)
+                self.assertIn("Slice=vftest.slice", cfg[0].read_text())
+                if bad == "no":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("VF_NEW_RUNNER_CONFIG_VERIFIED", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn("VF_NEW_RUNNER_CONFIG_VERIFIED", result.stdout)
+
+
 if __name__=="__main__":
     unittest.main()
