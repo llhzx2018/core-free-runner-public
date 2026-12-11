@@ -90,47 +90,18 @@ export function publicFiles(site) {
             verify_canonical(p, sha)
 
 
-    def test_dedicated_workflow_isolated_credentials(self):
-        root = Path(__file__).resolve().parents[1]
-        p = root / ".github/workflows/pages-owner-deploy.yml"
-        data = yaml.load(p.read_text(), Loader=StrictLoader)
-        self.assertEqual(set(data["on"]), {"issue_comment"})
-        self.assertEqual(data["on"]["issue_comment"]["types"], ["created"])
-        self.assertEqual(set(data["jobs"]), {"prepare", "deploy", "public-readback"})
-        self.assertIn("s03-pages-nonmatching-",data["concurrency"]["group"])
-        self.assertIn("VF-S03-PAGES-V1 ",data["concurrency"]["group"])
-        self.assertEqual(data["concurrency"]["cancel-in-progress"],"false")
-        for name, job in data["jobs"].items():
-            self.assertIn("refs/heads/main", job["if"])
-            self.assertIn("github.run_attempt == 1", job["if"])
-            self.assertIn("github.event.issue.number == 4764", job["if"])
-            if name != "deploy":
-                self.assertNotIn("environment", job)
-                self.assertNotIn("CLOUDFLARE_", str(job))
-            else:
-                self.assertEqual(job["environment"], "cloudflare-pages-production")
-                self.assertNotIn("VF_PRIVATE_READ_TOKEN", str(job))
-                secret_steps = [s for s in job["steps"] if "CLOUDFLARE_" in str(s)]
-                self.assertEqual(len(secret_steps), 1)
-                self.assertEqual(secret_steps[0]["run"], "python3 -B -m scripts.pages_runtime deploy")
-            for step in job["steps"]:
-                if "uses" in step:
-                    self.assertRegex(step["uses"], r"^[^@]+@[a-f0-9]{40}$")
-        self.assertEqual(inspect_workflow(p)["failures"], [])
-
-    def test_dedicated_readonly_probe_has_no_upload(self):
-        p = Path(__file__).resolve().parents[1] / ".github/workflows/pages-readonly-probe.yml"
-        data = yaml.load(p.read_text(), Loader=StrictLoader)
-        self.assertIn("s03-pages-nonmatching-",data["concurrency"]["group"])
-        self.assertIn("s03-pages-readonly",data["concurrency"]["group"])
-        self.assertIn("VF-S03-PAGES-READONLY-V1 ",data["concurrency"]["group"])
-        job = data["jobs"]["readonly"]
-        self.assertIn("refs/heads/main", job["if"])
-        self.assertIn("VF-S03-PAGES-READONLY-V1 ", job["if"])
-        self.assertEqual(job["environment"], "cloudflare-pages-production")
-        self.assertNotIn("wrangler", p.read_text().lower())
-        self.assertNotIn("VF_PRIVATE_READ_TOKEN", p.read_text())
-
+    def test_retired_legacy_workflows_cannot_attach_production_environment(self):
+        root = Path(__file__).resolve().parents[1]/".github/workflows"
+        for name in ("pages-owner-deploy.yml","pages-readonly-probe.yml"):
+            p=root/name
+            data=yaml.load(p.read_text(),Loader=StrictLoader)
+            self.assertEqual(set(data["on"] if isinstance(data["on"],dict) else [data["on"]]),{"workflow_dispatch"})
+            self.assertEqual(set(data["jobs"]),{"retired"})
+            self.assertNotIn("environment",data["jobs"]["retired"])
+            self.assertNotIn("secrets.",p.read_text())
+            self.assertNotIn("wrangler",p.read_text().lower())
+            self.assertIn("exit 1",p.read_text())
+            self.assertEqual(inspect_workflow(p)["failures"],[])
 
     def test_d01_alternative_cannot_escape_exact_adopted_case(self):
         require_d01_exact(dict(D01_EXACT))
@@ -174,7 +145,7 @@ export function publicFiles(site) {
         with self.assertRaises(ValueError):
             parse_deploy_request(body)
         with self.assertRaises(ValueError):
-            parse_direct_static_request(body.replace("TARGET=W01_DEV", "TARGET=W01_APP"))
+            parse_direct_static_request(body.replace("TARGET=W01_DEV", "TARGET=W01_UNKNOWN"))
         for changed in (body.replace(" TARGET=W01_DEV "," TARGET=W01 "),
                         body+" RELEASE=1", body.replace(" BYTES=1347492 "," BYTES=0 ")):
             with self.assertRaises(ValueError):

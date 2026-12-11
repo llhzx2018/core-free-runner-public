@@ -12,7 +12,7 @@ import re
 import stat
 import zipfile
 
-from scripts.pages_contract import TARGETS, WEB01_SITES, require, verified_repository, web01_site_binding
+from scripts.pages_contract import TARGETS, WEB01_SITES, require, verified_repository, web01_site_binding, site_config
 
 D01_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+\.(js|css|svg|png|jpe?g|ico|webp|woff2|gif)")
 D01_ROOT = {"index.html", "release.json", "robots.txt"}
@@ -107,11 +107,12 @@ def web01_inventory(q, files):
     if q["target"] == "W01_APP":
         require(files.keys() == W01_V5, "WEB01_APP_INVENTORY")
     else:
-        require("release.json" in files and "catalog.json" not in files
-                and any(n.startswith("assets/") and n.endswith(".js") for n in files)
-                and any(n.startswith("assets/") and n.endswith(".css") for n in files), "WEB01_DEV_INVENTORY")
+        require("release.json" in files and "catalog.json" not in files, "WEB01_STATIC_INVENTORY")
+        if site_config(q["target"])["profile"] == "compiled":
+            require(any(n.startswith("assets/") and n.endswith(".js") for n in files)
+                    and any(n.startswith("assets/") and n.endswith(".css") for n in files), "WEB01_DEV_INVENTORY")
         identity = json.loads(files["release.json"])
-        require(identity.get("site_id") == "dev" and identity.get("version") == q["version"]
+        require(identity.get("site_id") == q["site_id"] and identity.get("version") == q["version"]
                 and identity.get("status") == "formal-eligible", "WEB01_DEV_FORMAL_IDENTITY")
 
 
@@ -164,7 +165,7 @@ def allowed_path(target, name):
         return name in D01_ROOT or D01_ASSET.fullmatch(name) is not None
     if target in ("W01","W01_APP"):
         return name in W01_V5
-    if target == "W01_DEV":
+    if target in WEB01_SITES:
         if name in {"index.html","robots.txt","_headers","release.json"}:
             return True
         return re.fullmatch(r"assets/(?:[A-Za-z0-9_-]+/){0,2}[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:js|css|svg|png|jpe?g|webp|gif|ico|woff2?|txt|json)", name) is not None and not re.search(r"registry|secret|credential|private|(?:^|/)\.", name, re.I)
@@ -247,7 +248,7 @@ def verify_handoff(q, root, manifest, expected_digest):
         require(not path.is_symlink(), "HANDOFF_SYMLINK")
         if path.is_dir():
             require((q["target"] == "D01" and name == "assets") or
-                    (q["target"] == "W01_DEV" and re.fullmatch(r"assets(?:/[A-Za-z0-9_-]+){0,2}", name)),
+                    (q["target"] in WEB01_SITES and q["target"] != "W01_APP" and re.fullmatch(r"assets(?:/[A-Za-z0-9_-]+){0,2}", name)),
                     "HANDOFF_DIRECTORY")
             continue
         require(path.is_file() and allowed_path(q["target"], name), "HANDOFF_PATH")

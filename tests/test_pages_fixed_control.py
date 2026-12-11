@@ -59,30 +59,29 @@ class FixedControlTest(unittest.TestCase):
             else:
                 self.assertEqual(parse(sync)[0],"sync")
 
-    def test_retained_static_only_on_new_dev_fixed_tag(self):
+    def test_retained_static_on_shared_protected_main(self):
         probe=f"{PREFIX} STATIC-PROBE TARGET=W01_DEV GOV={SHA} OWNING={SHA} CONTROL={SHA}"
         mode,p=parse(probe)
         self.assertEqual(mode,"probe")
-        self.assertEqual(selected_tag(p),DIRECT_TAG)
+        self.assertEqual(selected_tag(p),DIRECT_BRANCH)
         body=(f"{PREFIX} TARGET=W01_DEV ACTION=deploy VERSION=0.1.5 SOURCE={SHA} TREE={SHA}"
               " BYTES=1347492 SHA256="+"b"*64+f" HOLD={SHA} GOV={SHA} OWNING={SHA} CONTROL={SHA}"
               " PROJECT_SHA256="+"c"*64+" PROBE=12")
         mode,q=parse(body)
         self.assertEqual(mode,"deploy")
-        self.assertEqual(selected_tag(q),DIRECT_TAG)
+        self.assertEqual(selected_tag(q),DIRECT_BRANCH)
         self.assertNotIn("release",q)
         self.assertEqual(q["delivery_mode"],p["delivery_mode"])
-        for invalid in (probe.replace("W01_DEV","W01_APP"),body.replace("W01_DEV","W01_APP"),
+        self.assertEqual(parse(probe.replace("W01_DEV","W01_APP"))[1]["target"],"W01_APP")
+        self.assertEqual(parse(body.replace("W01_DEV","W01_APP"))[1]["target"],"W01_APP")
+        for invalid in (probe.replace("W01_DEV","W01_UNKNOWN"),body.replace("W01_DEV","W01_UNKNOWN"),
                         body.replace("ACTION=deploy","ACTION=rollback")):
             with self.assertRaises(ValueError):parse(invalid)
         for old in (LEGACY_SOURCE,PREVIOUS_SOURCE,V4_SOURCE,V5_SOURCE):
             with self.assertRaises(ValueError):selected_tag({**q,"control":old})
-        direct_rule={**rule(),"name":DIRECT_RULESET,
-                     "conditions":{"ref_name":{"include":[DIRECT_REF],"exclude":[]}}}
-        stable_ruleset(direct_rule,DIRECT_TAG)
-        with self.assertRaises(ValueError):stable_ruleset(rule(),DIRECT_TAG)
+        with self.assertRaises(ValueError):stable_ruleset(rule(),DIRECT_BRANCH)
         q.update(fixed_kind="deploy",fixed_tree="d"*40)
-        self.assertEqual(runtime.web01_fixed_marker(q),"S03_WEB01_DEV_DIRECT_CONTROL="+SHA+":"+"d"*40)
+        self.assertEqual(runtime.web01_fixed_marker(q),"S03_PAGES_SHARED_MAIN=YES")
         with self.assertRaises(ValueError):runtime.web01_fixed_marker({**q,"fixed_kind":"sync"})
 
     def test_tag_rules(self):
@@ -230,7 +229,7 @@ class FixedControlTest(unittest.TestCase):
         self.assertIn(DIRECT_REF,data["concurrency"]["group"])
         for name in ("readonly","prepare","write-authority","deploy","public-readback","execution-result"):
             self.assertIn(DIRECT_REF,data["jobs"][name]["if"])
-            self.assertIn("inputs.target == 'W01_DEV'",data["jobs"][name]["if"])
+            self.assertIn("inputs.comment_id != '0'",data["jobs"][name]["if"])
         for name in ("hourly-read","hourly-prepare","hourly-apply"):
             self.assertNotIn(DIRECT_REF,data["jobs"][name]["if"])
         for name in ("hourly-read","hourly-prepare","write-authority","hourly-apply","execution-result"):
