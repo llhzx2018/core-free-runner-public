@@ -21,16 +21,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      VF_SOURCE: '3b8072a3a11906a32263bab2995c063b3c999c6b'
-      VF_TREE: '9e56694828e96037e821c6d4f38806e95d0525ca'
-      VF_BASE: 'c451fbb0a620899a3ff0eaec5d2262381aad30a3'
+      VF_SOURCE: 'cdeb51c85b7e3dc11bdf9bbc3b99024fa0e5fb88'
+      VF_TREE: '1c39cb5e0eddc30a3e4222bac2858a45eb9a2032'
+      VF_BASE: 'c575697e5aeaa828aead66e538ba09802c99963c'
       VF_GOV: 'e2d6a507a67b0098d5dbf99090d9537346af2fc8'
     steps:
       - name: Checkout exact WEB01 admission source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: llhzx2018/site-web
-          ref: '3b8072a3a11906a32263bab2995c063b3c999c6b'
+          ref: 'cdeb51c85b7e3dc11bdf9bbc3b99024fa0e5fb88'
           token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
           path: admission-web
           fetch-depth: 0
@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
           lfs: false
           submodules: false
-      - name: Prove exact source, scope, route and read-only controls
+      - name: Prove exact transport-only fix and isolated HTTP regressions
         working-directory: admission-web
         shell: bash
         run: |
@@ -56,58 +56,78 @@ jobs:
           set +x
           umask 077
           python3 -B - <<'PY'
-          import json, os, re, subprocess, textwrap
+          import ast, io, json, os, re, subprocess, textwrap, urllib.error, urllib.request
           from pathlib import Path
+          from unittest.mock import patch
           e=os.environ
           def git(*args):
               return subprocess.check_output(["git",*args],stderr=subprocess.DEVNULL)
-          def need(ok, label):
-              if not ok: raise SystemExit("WEB01_ENTRY_DENIED:"+label)
+          def need(ok,label):
+              if not ok: raise SystemExit("WEB01_TRANSPORT_DENIED:"+label)
           def rev(x):
               return git("rev-parse",x).decode().strip()
           source,tree,base=e["VF_SOURCE"],e["VF_TREE"],e["VF_BASE"]
-          prior="39632580cda81bed629b79478a561a815fccbc0d"
           entry=".github/workflows/dev015-readonly-admission.yml"
-          need(rev("HEAD")==source and rev("HEAD^{tree}")==tree,"EXACT_SOURCE")
-          need(rev("HEAD^")==prior and rev(prior+"^")==base,"ANCESTRY")
-          need(rev(base+"^{tree}")=="ba68f05a9d01bbc9fbe4cf1373d66ef5d8ce17c7","BASE_TREE")
-          need(not git("status","--porcelain"),"CLEAN_CHECKOUT")
-          need(git("diff","--no-ext-diff","--no-renames","--name-status",base,source)==("A\t"+entry+"\n").encode(),"EXACT_DIFF")
-          need(git("diff","--no-ext-diff","--no-renames","--name-status",prior,source)==("M\t"+entry+"\n").encode(),"LABEL_DIFF")
-          need(git("ls-tree",source,"--",entry)==("100644 blob aab0c3a4bb98b7683b843c633f66db70d8b4c7af\t"+entry+"\n").encode(),"ENTRY_BLOB")
-          old=git("show",prior+":"+entry)
-          new=Path(entry).read_bytes()
-          need(old.count(b"runs-on: [self-hosted, linux, x64, vf-p10]")==1 and new==old.replace(b"runs-on: [self-hosted, linux, x64, vf-p10]",b"runs-on: [vf-p10]"),"EXACT_LABEL_REPLACEMENT")
-          cfg=json.loads(Path("../admission-gov/governance/agent/VF_AGENT_INFRA_AUTHORITY.json").read_text())
-          binding=cfg["repository_scoped_hyperv_exception"]["projects"]["P10"]
-          need(binding["repo"]=="llhzx2018/site-web" and binding["runner"]=="VF-P10-HyperV" and binding["label"]=="vf-p10","AUTHORITY_BINDING")
-          s=new.decode()
-          need(re.findall(r"(?m)^    runs-on: (.+)$",s)==["[vf-p10]"],"ROUTE")
-          need(re.findall(r"(?m)^  ([a-z-]+): (read|write|none)$",s)==[("contents","read"),("pull-requests","read")],"READ_ONLY_PERMISSIONS")
-          need("secrets." not in s and not re.search(r"(?m)^\s+[a-z-]+: write\s*$",s),"NO_WRITE_SECRET")
-          need(all(x in s for x in ("github.event.comment.user.id == 211045687","github.event.issue.number == 56","github.run_attempt == 1","github.ref == 'refs/heads/main'","github.repository_id == '1482052934'","persist-credentials: false","timeout-minutes: 8","VF-P10-HyperV","vftest.slice","WEB01_DEV015_READONLY_CLEANUP=PASS","WEB01_DEV015_RELEASE_CONTROL_NEGATIVES=5/5")),"GUARD_PRESERVATION")
-          need(not re.search(r"\b(?:gh\s+release|git\s+push|gh\s+api\s+-X)\b",s),"NO_PUBLISHER")
-          lines=s.splitlines()
-          count=0
-          for i,line in enumerate(lines):
-              m=re.match(r"^( +)(?:- )?run: (.*)$",line)
-              if not m: continue
-              cmd=m[2]
-              if cmd in ("|","|-"):
-                  block=[]
-                  for v in lines[i+1:]:
-                      if v.strip() and len(v)-len(v.lstrip())<=len(m[1]): break
-                      block.append(v)
-                  cmd=textwrap.dedent("\n".join(block))
-              cmd=re.sub(r"\$\{\{[^\n]*?\}\}","vf-expression",cmd)
-              need(subprocess.run(["bash","-n"],input=cmd,text=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0,"BASH_SYNTAX")
-              for body in re.findall(r"(?m)^.*<<'PY'\n([\s\S]*?)\nPY$",cmd):
-                  try: compile(body,"private-workflow","exec")
-                  except Exception: raise SystemExit("WEB01_ENTRY_DENIED:PYTHON_SYNTAX")
-              count+=1
-          need(count==3,"STEP_COUNT")
-          print("WEB01_ENTRY_EXACT_SOURCE_DIFF_ROUTE_AND_GUARDS=PASS")
-          print("WEB01_ENTRY_CONTROL_SYNTAX=PASS")
+          need(rev("HEAD")==source and rev("HEAD^{tree}")==tree and rev("HEAD^")==base,"IDENTITY")
+          need(rev(base+"^{tree}")=="9e56694828e96037e821c6d4f38806e95d0525ca","BASE_TREE")
+          need(not git("status","--porcelain"),"CLEAN")
+          need(git("diff","--no-ext-diff","--no-renames","--name-status",base,source)==("M\t"+entry+"\n").encode(),"DIFF")
+          need(rev(base+":"+entry)=="aab0c3a4bb98b7683b843c633f66db70d8b4c7af" and rev(source+":"+entry)=="c999645d3a6f6b44f5352010ecb1a4b3c0d3d88f","BLOBS")
+          before=git("show",base+":"+entry).decode()
+          after=Path(entry).read_text()
+          lo=after.index("          class NoRedirect")
+          hi=after.index("          repo=api",lo)
+          oldlo=before.index("          def api(path):")
+          oldhi=before.index("          repo=api",oldlo)
+          need(after[:lo].replace("urllib.error, urllib.request","subprocess")==before[:oldlo] and after[hi:]==before[oldhi:],"UNCHANGED_OTHER_GATES")
+          client=textwrap.dedent(after[lo:hi])
+          parsed=ast.parse(client)
+          need([x.name for x in parsed.body]==["NoRedirect","api"],"FIXED_CLIENT_DEFINITIONS")
+          env={"urllib":urllib,"json":json,"re":re,"e":{"GH_TOKEN":"synthetic-not-a-credential"},"need":need}
+          exec(compile(parsed,"exact-reviewed-api-client","exec"),env)
+          api=env["api"]
+          class Response(io.BytesIO):
+              status=200
+          class Opener:
+              def __init__(self,response=None,error=None):
+                  self.response=response
+                  self.error=error
+                  self.calls=[]
+              def open(self,req,timeout):
+                  self.calls.append((req,timeout))
+                  if self.error: raise self.error
+                  return self.response
+          def denied(op,path,expected):
+              with patch.object(urllib.request,"build_opener",return_value=op):
+                  try: api(path)
+                  except SystemExit as err:
+                      need(str(err).endswith(expected),"DENIAL_CLASS")
+                  else: need(False,"UNEXPECTED_ACCEPT")
+          for path in ("","/pulls/56","/git/commits/"+"a"*40):
+              o=Opener(Response(b'{"ok":true}'))
+              with patch.object(urllib.request,"build_opener",return_value=o) as build:
+                  need(api(path)=={"ok":True},"GET_RESULT")
+                  req,timeout=o.calls[0]
+                  need(req.full_url=="https://api.github.com/repos/llhzx2018/site-web"+path and req.get_method()=="GET" and timeout==20,"GET_SCOPE")
+                  need(req.get_header("Authorization")=="Bearer synthetic-not-a-credential","TOKEN_HEADER")
+                  need(isinstance(build.call_args.args[0],env["NoRedirect"]),"REDIRECT_HANDLER")
+          need(env["NoRedirect"]().redirect_request(None,None,302,None,None,"https://example.invalid")==None,"NO_REDIRECT")
+          o=Opener(Response(b'{}'))
+          denied(o,"/releases","API_PATH")
+          need(not o.calls,"REJECT_BEFORE_IO")
+          for code in (302,403,404):
+              denied(Opener(error=urllib.error.HTTPError("https://api.github.com",code,"test",{},None)),"","API_HTTP_"+str(code))
+          denied(Opener(error=urllib.error.URLError("test")),"","API_READ_FAILED")
+          denied(Opener(error=TimeoutError()),"","API_READ_FAILED")
+          denied(Opener(Response(b"x"*4194305)),"","API_RESPONSE_SIZE")
+          denied(Opener(Response(b"[]")),"","API_RESPONSE_TYPE")
+          denied(Opener(Response(b"{")),"","API_READ_FAILED")
+          bad=Response(b"{}")
+          bad.status=201
+          denied(Opener(bad),"","API_STATUS")
+          print("WEB01_TRANSPORT_EXACT_SOURCE_AND_OTHER_GUARDS=PASS")
+          print("WEB01_TRANSPORT_STD_LIB_GET_AND_FAIL_CLOSED=PASS")
+          print("WEB01_TRANSPORT_MOCK_CASES=14/14;LIVE_CREDENTIAL_NOT_USED")
           PY
       - name: Run existing architecture and YAML admission gates
         shell: bash
