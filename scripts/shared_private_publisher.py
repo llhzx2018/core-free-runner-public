@@ -98,7 +98,17 @@ def assets(q):
 def validate(body):
     need(isinstance(body, str) and body.startswith(PREFIX) and len(body) <= 20000, "REQUEST")
     q = load(body[len(PREFIX):])
-    need(isinstance(q, dict) and set(q) == {"action", "project", "version", "source", "tree",
+    need(isinstance(q, dict), "REQUEST_OBJECT")
+    if q.get("action") == "probe":
+        need(set(q) == {"action", "projects", "gov", "control"} and
+             match(HEX, q["gov"]) and match(HEX, q["control"]) and
+             isinstance(q["projects"], list) and 1 <= len(q["projects"]) <= len(PROFILES),
+             "PROBE_FIELDS")
+        for project in q["projects"]:
+            profile(project)
+        need(len(set(q["projects"])) == len(q["projects"]), "PROBE_DUPLICATE")
+        return q
+    need(set(q) == {"action", "project", "version", "source", "tree",
          "hold", "hold_tree", "gov", "owning", "control", "assets", "proofs"}, "REQUEST_FIELDS")
     need(q["action"] == "issue", "ACTION")
     profile(q["project"])
@@ -167,6 +177,17 @@ class API:
             raise ValueError("UPLOAD_HTTP_" + str(e.code)) from None
 
 
+class ReadOnly(API):
+    """Probe and historical witness cannot perform a mutation, even with
+    the existing Publisher token used only for GET permission metadata."""
+    def call(self, path, method="GET", data=None, **kw):
+        need(method == "GET" and data is None, "READ_ONLY_OPERATION")
+        return super().call(path, method, data, **kw)
+
+    def upload(self, *args):
+        raise ValueError("READ_ONLY_OPERATION")
+
+
 def get(api, repo, path="", **kw):
     return api.call("repos/" + repo + path, **kw)
 
@@ -231,21 +252,30 @@ def text_at(api, repo, tree, path):
     return blob_data(api, repo, row).decode("utf-8"), row["sha"]
 
 
-def gov_owning(api, q):
-    repo = scope(api, q["project"])
-    main_is(api, GOV, q["gov"])
-    g = get(api, GOV, "/git/commits/" + q["gov"])
-    need(g.get("sha") == q["gov"] and match(HEX, g.get("tree", {}).get("sha")), "GOV_COMMIT")
+def gov_registry(api, gov):
+    main_is(api, GOV, gov)
+    g = get(api, GOV, "/git/commits/" + gov)
+    need(g.get("sha") == gov and match(HEX, g.get("tree", {}).get("sha")), "GOV_COMMIT")
     gt = g["tree"]["sha"]
     current, _ = text_at(api, GOV, gt, "CURRENT.md")
     need("skill-release" in current and "Formal Release" in current, "GOV_CURRENT")
     registry = load(text_at(api, GOV, gt, REGISTRY)[0])
-    _, rid, protocol, _ = profile(q["project"])
+    need(registry.get("schema") == "vf.git-repository-registry.v1", "GOV_REGISTRY_SCHEMA")
+    return registry
+
+
+def registry_scope(registry, project):
+    repo, rid, protocol, _ = profile(project)
     rows = [r for r in registry["repositories"] if r.get("repository_id") == rid]
     need(len(rows) == 1 and all(rows[0].get(k) == v for k,v in {
          "repository": repo, "project_id": protocol, "visibility": "private",
          "expected_default_branch": "main", "lifecycle": "ACTIVE",
          "route_status": "CURRENT_ROUTE", "source_class": "VF_OWNED"}.items()), "GOV_SCOPE")
+
+
+def gov_owning(api, q):
+    registry_scope(gov_registry(api, q["gov"]), q["project"])
+    repo = scope(api, q["project"])
     main_is(api, repo, q["source"])
     commit_tree(api, repo, q["source"], q["tree"])
     need(text_at(api, repo, q["tree"], "VERSION")[0].strip() == q["version"], "OWNING_VERSION")
@@ -338,15 +368,27 @@ def live_admit(api, q, c, number):
          [x.get("id") for x in inv["workflow_runs"] if x.get("display_title") == title] == [rid], "SINGLE_GO_RUN")
 
 
+def release_inventory(api, repo, tag):
+    matches = []
+    for page in range(1, 51):
+        rows = get(api, repo, "/releases?per_page=100&page=" + str(page))
+        need(isinstance(rows, list) and len(rows) <= 100, "RELEASE_INVENTORY")
+        matches.extend(r for r in rows if r.get("tag_name") == tag)
+        if len(rows) < 100:
+            return matches
+    raise ValueError("RELEASE_INVENTORY_LIMIT")
+
+
 def absent(api, repo, tag):
     need(get(api, repo, "/git/ref/tags/" + tag, missing=True) is None and
          get(api, repo, "/releases/tags/" + tag, missing=True) is None, "TAG_RELEASE_EXISTS")
-    for page in range(1, 51):
-        rows = get(api, repo, "/releases?per_page=100&page=" + str(page))
-        need(isinstance(rows, list) and len(rows) <= 100 and all(r.get("tag_name") != tag for r in rows), "EXISTING_RELEASE_OR_DRAFT")
-        if len(rows) < 100:
-            return
-    raise ValueError("RELEASE_INVENTORY_LIMIT")
+    need(not release_inventory(api, repo, tag), "EXISTING_RELEASE_OR_DRAFT")
+
+
+def sole_draft(api, repo, tag, rid):
+    matches = release_inventory(api, repo, tag)
+    need(len(matches) == 1 and matches[0].get("id") == rid and
+         matches[0].get("draft") is True, "DRAFT_UNIQUENESS")
 
 
 def check_bytes(raw, a):
@@ -433,6 +475,7 @@ def publish(api, q, root):
     release_identity(rel, tag, q["source"], True)
     rid = rel["id"]
     print("SHARED_PUBLISHER_DRAFT=" + str(rid), flush=True)
+    sole_draft(api, repo, tag, rid)
     if get(api, repo, "/git/ref/tags/" + tag, missing=True) is None:
         get(api, repo, "/git/refs", method="POST", data={"ref": "refs/tags/" + tag, "sha": q["source"]})
     tag_identity(api, repo, tag, q["source"])
@@ -447,6 +490,7 @@ def publish(api, q, root):
     exact_assets(draft, specs, ids)
     tag_identity(api, repo, tag, q["source"])
     main_is(api, repo, q["source"])
+    sole_draft(api, repo, tag, rid)
     final = get(api, repo, "/releases/" + str(rid), method="PATCH",
                 data={"draft": False, "make_latest": "true", "target_commitish": q["source"]})
     release_identity(final, tag, q["source"], False, rid)
@@ -487,17 +531,42 @@ def cli(phase):
         live_admit(api, q, c, number)
         root.mkdir(mode=0o700, exist_ok=False)
         write_private(root / "admitted.json", json.dumps(mark).encode())
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write("mode=" + q["action"] + "\n")
     else:
         need(root.is_dir() and not root.is_symlink() and load(local_file(root, "admitted.json")) == mark, "ADMISSION_MARKER")
+        if q["action"] == "probe":
+            readonly = ReadOnly()
+            if phase == "probe-read":
+                registry = gov_registry(readonly, q["gov"])
+                for project in q["projects"]:
+                    registry_scope(registry, project)
+                    scope(readonly, project)
+                    print("SHARED_PUBLISHER_PRIVATE_READ_SCOPE=PASS;PROJECT=" + project)
+                write_private(root / "probe.json", json.dumps(q).encode())
+            elif phase == "probe-write-scope":
+                need(load(local_file(root, "probe.json")) == q, "PROBE_MARKER")
+                for project in q["projects"]:
+                    scope(readonly, project, write=True)
+                    print("SHARED_PUBLISHER_EXISTING_WRITE_SCOPE=PASS;PROJECT=" + project)
+                print("SHARED_PUBLISHER_SCOPE_PROBE=PASS;MUTATIONS=0")
+            else:
+                raise ValueError("PROBE_PHASE")
+            return
         if phase == "verify":
             stage(api, q, root)
         elif phase == "authority-recheck":
             gov_owning(api, q)
             staged(q, root)
+            write_private(root / "authority.json", json.dumps(mark).encode())
         elif phase == "recheck":
+            need(load(local_file(root, "authority.json")) == mark, "AUTHORITY_RECHECK")
             live_admit(api, q, c, number)
             staged(q, root)
+            write_private(root / "authorized.json", json.dumps(mark).encode())
         elif phase == "issue":
+            need(load(local_file(root, "authority.json")) == mark and
+                 load(local_file(root, "authorized.json")) == mark, "FINAL_ADMISSION")
             publish(api, q, root)
         elif phase == "readback":
             readback(api, q, root)
