@@ -73,9 +73,16 @@ def current(repo):
 
 
 def raw_file(repo, path, ref):
-    data = gh(repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
-    require(data.get("type") == "file" and data.get("encoding") == "base64", "REPOSITORY_FILE")
-    raw = base64.b64decode(data["content"])
+    api = repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref
+    data = gh(api)
+    require(data.get("type") == "file" and isinstance(data.get("sha"), str)
+            and re.fullmatch(r"[a-f0-9]{40}", data["sha"]), "REPOSITORY_FILE")
+    if data.get("encoding") == "base64" and isinstance(data.get("content"), str) and data["content"]:
+        raw = base64.b64decode(data["content"])
+    else:
+        env={k:v for k,v in os.environ.items() if k not in ("CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN")}
+        raw = command("GITHUB_RAW_FILE", ["gh", "api", "-H",
+                      "Accept: application/vnd.github.raw+json", api], env=env)
     blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
     require(data.get("sha") == blob, "REPOSITORY_FILE_BLOB")
     return raw
