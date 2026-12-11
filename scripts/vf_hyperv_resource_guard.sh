@@ -134,12 +134,17 @@ case "${1:-apply}" in
 esac
 # The legacy global operation is incompatible with additional protected units.
 # Preserve the aggregate slice rather than removing it under a new service.
-for cfg in /etc/systemd/system/actions.runner.llhzx2018-*.service.d/90-vf-resource-guard.conf; do
- [[ -e "$cfg" || -L "$cfg" ]] || continue
- known=0
- for u in "${units[@]}"; do [[ "$cfg" == "$(dropin "$u")" ]] && known=1; done
- [[ "$known" == 1 ]] || { echo REFUSED_ADDITIONAL_PROTECTED_UNIT; exit 2; }
-done
+legacy_units_only() {
+ local cfg known u
+ for cfg in /etc/systemd/system/actions.runner.llhzx2018-*.service.d/90-vf-resource-guard.conf; do
+  [[ -e "$cfg" || -L "$cfg" ]] || continue
+  known=0
+  for u in "${units[@]}"; do [[ "$cfg" == "$(dropin "$u")" ]] && known=1; done
+  [[ "$known" == 1 ]] || { echo REFUSED_ADDITIONAL_PROTECTED_UNIT; exit 2; }
+ done
+}
+legacy_units_only
+
 rollback_idle() {
  local tickets
  if systemctl is-active --quiet docker.service; then idle; return; fi
@@ -172,6 +177,7 @@ else
  done
  need test "$ready" = 1
 fi
+legacy_units_only
 for u in "${units[@]}"; do
  need test "$(systemctl show "$u" -p LoadState --value)" = loaded
  need test "$(systemctl show "$u" -p User --value)" = victor
@@ -180,6 +186,7 @@ done
 # active services. Refuse if an unrelated administrator edited them meanwhile.
 restore() {
  local u
+ legacy_units_only
  need rollback_idle
  for u in "${units[@]}"; do systemctl stop "$u" || return 1; done
  for u in "${units[@]}"; do rm -f -- "$(dropin "$u")" || return 1; done
