@@ -3,7 +3,7 @@ from pathlib import Path
 import yaml
 from scripts.check_pages_preflight import StrictLoader
 from scripts.pages_runtime import require_branch, unique_run, verify_canonical, require_d01_exact, D01_EXACT, valid_probe_run
-from scripts.pages_contract import parse_probe
+from scripts.pages_contract import parse_probe, parse_direct_static_request
 from scripts.check_pages_preflight import inspect_workflow
 
 
@@ -147,6 +147,8 @@ export function publicFiles(site) {
             parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha)
         q = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL=" + sha)
         self.assertEqual(q["target"], "W01")
+        dev = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01_DEV CONTROL=" + sha)
+        self.assertEqual(dev["target"], "W01_DEV")
         with self.assertRaises(ValueError):
             parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL=" + sha + " ACTION=deploy")
         run = {"head_sha": sha, "event": "issue_comment", "status": "completed", "conclusion": "success",
@@ -156,6 +158,23 @@ export function publicFiles(site) {
         for patch in ({"head_sha": "f"*40}, {"conclusion": "failure"}, {"run_attempt": 2},
                       {"display_title": "VF-S03-PAGES-READONLY-V1 D01 comment-1"}):
             self.assertFalse(valid_probe_run({**run, **patch}, q))
+
+    def test_direct_static_request_has_no_release_prerequisite(self):
+        body=("VF-S03-PAGES-V1 TARGET=W01_DEV ACTION=deploy VERSION=0.1.5 "
+              "SOURCE="+"a"*40+" TREE="+"b"*40+" BYTES=1347492 SHA256="+"c"*64+
+              " HOLD="+"d"*40+" GOV="+"e"*40+" OWNING="+"f"*40+
+              " CONTROL="+"1"*40+" PROJECT_SHA256="+"2"*64)
+        q=parse_direct_static_request(body)
+        self.assertEqual(q["delivery_mode"],"retained-static")
+        self.assertEqual(q["pages_project"],"vf-dev")
+        self.assertEqual(q["asset_name"],"vf-dev-site-dev-v0.1.5.zip")
+        self.assertNotIn("release",q)
+        self.assertNotIn("asset",q)
+        self.assertNotIn("pr",q)
+        for changed in (body.replace(" TARGET=W01_DEV "," TARGET=W01 "),
+                        body+" RELEASE=1", body.replace(" BYTES=1347492 "," BYTES=0 ")):
+            with self.assertRaises(ValueError):
+                parse_direct_static_request(changed)
 
     def test_dedicated_workflow_tampering_is_denied(self):
         import tempfile
