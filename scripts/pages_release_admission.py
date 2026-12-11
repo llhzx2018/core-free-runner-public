@@ -86,13 +86,16 @@ def digest(data):
 
 
 def web01_receipt(q):
-    """Exact WEB01 owning vf.web.formal-release/1 shape."""
+    """Exact WEB01 versioned static delivery identity."""
     b = web01_site_binding(q["target"], q["version"])
-    return {"schema":"vf.web.formal-release/1","site_id":b["site_id"],
-            "repository_id":b["repository_id"],"source":q["source"],"tree":q["tree"],
-            "version":q["version"],"tag":b["tag"],"release_id":int(q["release"]),
-            "asset_id":int(q["asset"]),"asset_name":b["asset_name"],
-            "asset_bytes":int(q["bytes"]),"asset_sha256":q["sha256"]}
+    common = {"site_id":b["site_id"],"repository_id":b["repository_id"],
+              "source":q["source"],"tree":q["tree"],"version":q["version"],
+              "asset_name":b["asset_name"],"asset_bytes":int(q["bytes"]),
+              "asset_sha256":q["sha256"]}
+    if q.get("delivery_mode") == "retained-static":
+        return {"schema":"vf.web.retained-static/1", **common, "hold":q["hold"]}
+    return {"schema":"vf.web.formal-release/1", **common, "tag":b["tag"],
+            "release_id":int(q["release"]),"asset_id":int(q["asset"])}
 
 
 def web01_inventory(q, files):
@@ -114,15 +117,20 @@ def web01_inventory(q, files):
 
 def verify_web01_build_manifest(q, files, receipt, manifest):
     runtime_receipt = web01_receipt(q)
-    # The original pre-issue provenance cannot contain GitHub-assigned IDs.
-    # Admit only the exact owning schema and exact source/asset fields, never
-    # an arbitrary historical schema or a conflicting non-null identity.
-    original = {**runtime_receipt, "schema": "vf.web.formal-source/1",
-                "status": "formal-eligible-not-issued",
-                "repository": q["repository"], "pages_project": q["pages_project"],
-                "release_id": None, "asset_id": None,
-                "publisher_action": "INDEPENDENT_EXACT_OWNER_GO_REQUIRED"}
-    require(receipt == runtime_receipt or receipt == original, "WEB01_FORMAL_RECEIPT")
+    b = web01_site_binding(q["target"], q["version"])
+    # Original package provenance is source-bound and intentionally has no
+    # GitHub Release/Asset IDs. It can be deployed directly when exact bytes,
+    # source/tree, retained hold and provider target are independently verified.
+    original = {"schema":"vf.web.formal-source/1","site_id":b["site_id"],
+                "repository_id":b["repository_id"],"source":q["source"],"tree":q["tree"],
+                "version":q["version"],"tag":b["tag"],"release_id":None,"asset_id":None,
+                "asset_name":b["asset_name"],"asset_bytes":int(q["bytes"]),
+                "asset_sha256":q["sha256"],"status":"formal-eligible-not-issued",
+                "repository":q["repository"],"pages_project":q["pages_project"],
+                "publisher_action":"INDEPENDENT_EXACT_OWNER_GO_REQUIRED"}
+    require(receipt == original or
+            (q.get("delivery_mode") != "retained-static" and receipt == runtime_receipt),
+            "WEB01_FORMAL_RECEIPT")
     expected = {"schema":"vf.web.candidate-public/1","site_id":q["site_id"],
                 "version":q["version"],"status":"candidate","file_count":len(files),
                 "bytes":int(q["bytes"]),"sha256":q["sha256"],
@@ -132,9 +140,9 @@ def verify_web01_build_manifest(q, files, receipt, manifest):
 
 
 def verify_web01_original_sidecars(q, files, private):
-    """Check immutable four-file package; derive a separate runtime receipt.
-    Caller must first verify live Release/Tag/commit/merged PR and remote bytes.
-    This helper grants no authority and never changes issued asset bytes.
+    """Check immutable four-file package and derive the runtime delivery receipt.
+    Caller must first verify the exact source/tree, retained hold or formal
+    Release identity, and actual archive bytes. This helper grants no authority.
     """
     private = Path(private)
     name = web01_site_binding(q["target"], q["version"])["asset_name"]
@@ -211,11 +219,18 @@ def handoff_manifest(q, files):
     if q["target"] == "W01":
         require(files.keys() == w01_inventory(q), "W01_HANDOFF_INVENTORY")
     extra = {}
+    artifact = q.get("asset")
     if q["target"] in WEB01_SITES:
         web01_inventory(q, files)
-        extra = {k:q[k] for k in ("site_id","pages_project","version","release")}
+        extra = {k:q[k] for k in ("site_id","pages_project","version")}
+        if q.get("delivery_mode") == "retained-static":
+            extra.update(delivery_mode="retained-static", hold=q["hold"],
+                         asset_name=q["asset_name"])
+            artifact = q["hold"]
+        else:
+            extra["release"] = q["release"]
     return {**extra, "target": q["target"], "source": q["source"], "tree": q["tree"],
-            "asset": q["asset"], "site_sha256": q["sha256"],
+            "asset": artifact, "site_sha256": q["sha256"],
             "files": {name: {"bytes": len(data), "sha256": digest(data)}
                       for name, data in sorted(files.items())}}
 

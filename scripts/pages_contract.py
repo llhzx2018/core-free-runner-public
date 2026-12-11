@@ -63,6 +63,16 @@ REQUEST = re.compile(
 FIELDS = ("target", "action", "version", "source", "tree", "release", "asset",
           "bytes", "sha256", "pr", "gov", "owning", "control")
 
+DIRECT_STATIC_REQUEST = re.compile(
+    rf"VF-S03-PAGES-V1 TARGET=(W01_APP|W01_DEV) ACTION=(deploy)"
+    rf" VERSION=((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
+    rf" SOURCE=({HEX}) TREE=({HEX}) BYTES=([1-9][0-9]{{0,8}})"
+    rf" SHA256=([a-f0-9]{{64}}) HOLD=({HEX}) GOV=({HEX}) OWNING=({HEX})"
+    rf" CONTROL=({HEX}) PROJECT_SHA256=([a-f0-9]{{64}})"
+)
+DIRECT_STATIC_FIELDS = ("target","action","version","source","tree","bytes","sha256",
+                        "hold","gov","owning","control","project_sha256")
+
 
 def require(condition, label):
     if not condition:
@@ -82,6 +92,23 @@ def parse_request(body):
     require(result["target"] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     result.update(zip(("repository", "repository_id", "pages_project"), TARGETS[result["target"]]))
     return result
+
+
+def parse_direct_static_request(body):
+    """Exact retained tested static artifact; no Tag/Release/Asset/PR prerequisite."""
+    m = DIRECT_STATIC_REQUEST.fullmatch(body) if isinstance(body, str) else None
+    require(m is not None, "DIRECT_STATIC_REQUEST")
+    q = dict(zip(DIRECT_STATIC_FIELDS, m.groups()))
+    q.update(web01_site_binding(q["target"], q["version"]))
+    q["delivery_mode"] = "retained-static"
+    require(int(q["bytes"]) < 50_000_000, "DIRECT_STATIC_BYTES")
+    return q
+
+
+def parse_deploy_request(body):
+    if isinstance(body, str) and " TARGET=W01_" in body and " HOLD=" in body:
+        return parse_direct_static_request(body)
+    return parse_request(body)
 
 
 def parse_web01_fixed_request(body):
@@ -134,7 +161,7 @@ def validate_event(event, context, live_comment, now, designated_pr, parser=pars
 
 
 def parse_probe(body):
-    match = re.fullmatch(r"VF-S03-PAGES-READONLY-V1 TARGET=(D01|W01) CONTROL=([a-f0-9]{40})", body) if isinstance(body, str) else None
+    match = re.fullmatch(r"VF-S03-PAGES-READONLY-V1 TARGET=(D01|W01|W01_APP|W01_DEV) CONTROL=([a-f0-9]{40})", body) if isinstance(body, str) else None
     require(match, "EXACT_READONLY_REQUEST")
     require(match[1] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     return {"target": match[1], "control": match[2]}

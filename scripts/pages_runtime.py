@@ -16,7 +16,7 @@ import sys
 from urllib.parse import urlencode, quote
 from urllib.request import Request, build_opener
 
-from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, W01_NAMES, WEB01_SITES, web01_site_binding, verified_repository, require, validate_event, parse_probe
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, W01_NAMES, WEB01_SITES, web01_site_binding, verified_repository, require, validate_event, parse_probe, parse_deploy_request
 from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
                                              verify_handoff, verify_release, verify_release_metadata, verify_web01_build_manifest, verify_web01_original_sidecars)
 from scripts.pages_readonly_target import _read_project, deployment_inventory, NoRedirect, project_identity
@@ -72,10 +72,24 @@ def current(repo):
     return gh(repo_path(repo) + "/git/ref/heads/main")["object"]["sha"]
 
 
+def raw_file(repo, path, ref):
+    api = repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref
+    data = gh(api)
+    require(data.get("type") == "file" and isinstance(data.get("sha"), str)
+            and re.fullmatch(r"[a-f0-9]{40}", data["sha"]), "REPOSITORY_FILE")
+    if data.get("encoding") == "base64" and isinstance(data.get("content"), str) and data["content"]:
+        raw = base64.b64decode(data["content"])
+    else:
+        env={k:v for k,v in os.environ.items() if k not in ("CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN")}
+        raw = command("GITHUB_RAW_FILE", ["gh", "api", "-H",
+                      "Accept: application/vnd.github.raw+json", api], env=env)
+    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    require(data.get("sha") == blob, "REPOSITORY_FILE_BLOB")
+    return raw
+
+
 def text_file(repo, path, ref):
-    data = gh(repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
-    require(data.get("type") == "file" and data.get("encoding") == "base64", "AUTHORITY_FILE")
-    return base64.b64decode(data["content"]).decode("utf-8")
+    return raw_file(repo, path, ref).decode("utf-8")
 
 
 def put_output(key, value):
@@ -186,7 +200,8 @@ def require_probe(q):
 
 def intake():
     event, live, ctx = trusted_context(WORKFLOW)
-    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR)
+    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR,
+                       parser=parse_deploy_request)
     if q["target"] == "D01":
         require_d01_exact(q)
     check_single_comment(event, WORKFLOW, "VF-S03-PAGES-V1")
@@ -200,6 +215,7 @@ def intake():
         path.chmod(0o600)
     for key in ("target", "repository", "source", "tree", "owning"):
         put_output(key, q[key])
+    put_output("checkout_ref", q["owning"] if q.get("delivery_mode") == "retained-static" else q["source"])
     print("FRESH_EXACT_OWNER_SINGLE_RUN=PASS")
 
 
@@ -293,29 +309,31 @@ def prove_d01_identity():
 
 
 def recheck_web01_adoption(q):
-    require(q.get("target") in WEB01_SITES and q.get("fixed_kind") in ("probe","deploy","sync"),
-            "WEB01_FIXED_MODE")
+    require(q.get("target") in WEB01_SITES, "WEB01_SITE_MODE")
     marker = "S03_WEB01_SITE_ADOPTED=" + q["site_id"] + ":" + q["pages_project"]
     gov = text_file(GOV, "projects/current/P10_VF_App/02_CURRENT.md", q["gov"])
     owning = text_file(q["repository"], "docs/authority/CURRENT.md", q["owning"])
     acceptance = text_file(q["repository"], "docs/authority/ACCEPTANCE_MATRIX.md", q["owning"])
     documents = (gov, owning, acceptance)
     require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
-    control_marker = "S03_FIXED_PAGES_CONTROL=" + q["control"] + ":" + q["fixed_tree"]
-    require(all([line for line in doc.splitlines() if line.startswith("S03_FIXED_PAGES_CONTROL=")]
-                == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
-    if q["fixed_kind"] in ("deploy","sync"):
+    if q.get("delivery_mode") == "retained-static":
+        require(q.get("action") == "deploy", "WEB01_DIRECT_STATIC_ACTION")
+    else:
+        require(q.get("fixed_kind") in ("probe","deploy","sync"), "WEB01_FIXED_MODE")
+        control_marker = "S03_FIXED_PAGES_CONTROL=" + q["control"] + ":" + q["fixed_tree"]
+        require(all([line for line in doc.splitlines() if line.startswith("S03_FIXED_PAGES_CONTROL=")]
+                    == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
+    if q.get("delivery_mode") == "retained-static" or q.get("fixed_kind") in ("deploy","sync"):
         identity = "S03_WEB01_PROJECT=" + q["site_id"] + ":" + q["project_sha256"]
         writer = "S03_WEB01_WRITER_ACTIVE=" + q["site_id"]
-        require(all(identity in s.splitlines() and writer in s.splitlines() for s in documents),
+        require(all(identity in doc.splitlines() and writer in doc.splitlines() for doc in documents),
                 "WEB01_PROVIDER_AND_WRITER_ADOPTION")
-        rows = [s for s in owning.splitlines() if re.fullmatch(r"S03_WEB01_ONLINE_VERIFIER=[a-f0-9]{40}", s)]
+        rows = [line for line in owning.splitlines() if re.fullmatch(r"S03_WEB01_ONLINE_VERIFIER=[a-f0-9]{40}", line)]
         require(len(rows) == 1 and rows[0] in gov.splitlines() and rows[0] in acceptance.splitlines(),
                 "WEB01_ONLINE_VERIFIER_ADOPTION")
         pinned_file(q["repository"], "tests/multisite.browser.mjs", q["owning"], rows[0].split("=")[1])
-        # Never authorize the immutable legacy W01 writer and its replacement simultaneously.
-        from scripts.pages_fixed_control import LEGACY_SOURCE
         if q["target"] == "W01_APP":
+            from scripts.pages_fixed_control import LEGACY_SOURCE
             require(not any(line.startswith("S03_FIXED_PAGES_CONTROL="+LEGACY_SOURCE+":")
                             for doc in documents for line in doc.splitlines()), "WEB01_LEGACY_CONTROL_STILL_ADOPTED")
 
@@ -363,39 +381,70 @@ def prepare_download():
     q = request()
     repo = q["repository"]
     base = repo_path(repo)
-    tag = web01_site_binding(q["target"], q["version"])["tag"] if q["target"] in WEB01_SITES else "v" + q["version"]
-    release = gh(base + "/releases/tags/" + tag)
-    if q["target"] == "D01" and (not q.get("fixed_kind") or all(q.get(k) == v for k,v in D01_EXACT.items())):
-        name = verify_d01_adopted_case(q, release)
-    else:
-        # All other versions/targets retain the normal live PR gate. No 403 fallback.
-        name = verify_release(q, gh(base), gh(base + "/git/ref/tags/" + tag),
-                              gh(base + "/git/commits/" + q["source"]), release,
-                              gh(base + "/pulls/" + q["pr"]))
     cmp = gh(base + "/compare/" + q["source"] + "..." + q["owning"])
     require(cmp.get("status") in ("ahead", "identical") and
             cmp.get("merge_base_commit", {}).get("sha") == q["source"], "SOURCE_NOT_MAIN_ANCESTOR")
     private = ROOT / "release"
     private.mkdir(mode=0o700)
-    names = {name, "RELEASE_PROVENANCE.json", "SHA256SUMS"}
-    if q["target"] == "D01":
-        names.add("vf-ui-registry-v" + q["version"] + ".zip")
-    if q["target"] in WEB01_SITES:
-        names.add("site-manifest.json")
-    args = ["gh", "release", "download", tag, "--repo", base.removeprefix("repos/"), "--dir", str(private)]
-    for n in sorted(names):
-        args.extend(["--pattern", n])
-    command("ORIGINAL_DOWNLOAD", args)
-    require({p.name for p in private.iterdir()} == names, "PRIVATE_ASSET_INVENTORY")
-    for n in names:
-        rows = [a for a in release["assets"] if a.get("name") == n and a.get("state") == "uploaded"]
-        data = (private / n).read_bytes()
-        require(len(rows) == 1 and rows[0].get("size") == len(data)
-                and rows[0].get("digest") == "sha256:" + digest(data), "REMOTE_ASSET_BYTES")
-    (ROOT / "release-metadata.json").write_text(json.dumps(release))
-    (ROOT / "release-name").write_text(name)
+
+    if q.get("delivery_mode") == "retained-static":
+        require(q["target"] in WEB01_SITES and q["action"] == "deploy", "DIRECT_STATIC_MODE")
+        source = gh(base + "/git/commits/" + q["source"])
+        require(source.get("sha") == q["source"] and source.get("tree", {}).get("sha") == q["tree"],
+                "DIRECT_STATIC_SOURCE_TREE")
+        hold = gh(base + "/commits/" + q["hold"])
+        parents = hold.get("parents") or []
+        require(hold.get("sha") == q["hold"] and len(parents) == 1
+                and parents[0].get("sha") == q["source"], "DIRECT_STATIC_HOLD_PARENT")
+        directory = "WEB01_" + q["site_id"].upper() + "_" + q["version"].replace(".", "") + "_ORIGINALS"
+        names = {q["asset_name"], "RELEASE_PROVENANCE.json", "SHA256SUMS", "site-manifest.json"}
+        for name in names:
+            data = raw_file(repo, directory + "/" + name, q["hold"])
+            (private / name).write_bytes(data)
+            (private / name).chmod(0o600)
+        archive = private / q["asset_name"]
+        require(archive.stat().st_size == int(q["bytes"])
+                and digest(archive.read_bytes()) == q["sha256"], "DIRECT_STATIC_ORIGINAL_BYTES")
+        provenance = json.loads((private / "RELEASE_PROVENANCE.json").read_text())
+        require(provenance.get("schema") == "vf.web.formal-source/1"
+                and provenance.get("status") == "formal-eligible-not-issued"
+                and provenance.get("release_id") is None and provenance.get("asset_id") is None
+                and all(provenance.get(k) == v for k, v in {
+                    "site_id": q["site_id"], "repository_id": q["repository_id"],
+                    "source": q["source"], "tree": q["tree"], "version": q["version"],
+                    "asset_name": q["asset_name"], "asset_bytes": int(q["bytes"]),
+                    "asset_sha256": q["sha256"], "pages_project": q["pages_project"]}.items()),
+                "DIRECT_STATIC_PROVENANCE")
+        (ROOT / "release-name").write_text(q["asset_name"])
+        print("RETAINED_STATIC_ORIGINAL_BYTES=PASS")
+    else:
+        tag = web01_site_binding(q["target"], q["version"])["tag"] if q["target"] in WEB01_SITES else "v" + q["version"]
+        release = gh(base + "/releases/tags/" + tag)
+        if q["target"] == "D01" and (not q.get("fixed_kind") or all(q.get(k) == v for k,v in D01_EXACT.items())):
+            name = verify_d01_adopted_case(q, release)
+        else:
+            name = verify_release(q, gh(base), gh(base + "/git/ref/tags/" + tag),
+                                  gh(base + "/git/commits/" + q["source"]), release,
+                                  gh(base + "/pulls/" + q["pr"]))
+        names = {name, "RELEASE_PROVENANCE.json", "SHA256SUMS"}
+        if q["target"] == "D01":
+            names.add("vf-ui-registry-v" + q["version"] + ".zip")
+        if q["target"] in WEB01_SITES:
+            names.add("site-manifest.json")
+        args = ["gh", "release", "download", tag, "--repo", base.removeprefix("repos/"), "--dir", str(private)]
+        for n in sorted(names):
+            args.extend(["--pattern", n])
+        command("ORIGINAL_DOWNLOAD", args)
+        require({p.name for p in private.iterdir()} == names, "PRIVATE_ASSET_INVENTORY")
+        for n in names:
+            rows = [a for a in release["assets"] if a.get("name") == n and a.get("state") == "uploaded"]
+            data = (private / n).read_bytes()
+            require(len(rows) == 1 and rows[0].get("size") == len(data)
+                    and rows[0].get("digest") == "sha256:" + digest(data), "REMOTE_ASSET_BYTES")
+        (ROOT / "release-metadata.json").write_text(json.dumps(release))
+        (ROOT / "release-name").write_text(name)
+        print("FORMAL_RELEASE_AND_ORIGINAL_REMOTE_BYTES=PASS")
     require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
-    print("FORMAL_RELEASE_AND_ORIGINAL_REMOTE_BYTES=PASS")
 
 
 def write_files(root, files):
@@ -461,9 +510,13 @@ def verify_web01_owning_receipt(q, source, receipt):
 
 def prepare_stage(source):
     q = request()
-    require(command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip() == q["source"]
-            and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
-            "OWNING_SOURCE_IDENTITY")
+    head = command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip()
+    if q.get("delivery_mode") == "retained-static":
+        require(head == q["owning"], "OWNING_CURRENT_IDENTITY")
+    else:
+        require(head == q["source"]
+                and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
+                "OWNING_SOURCE_IDENTITY")
     archive = ROOT / "release" / (ROOT / "release-name").read_text()
     files = checked_site(q, archive)
     if q["target"] == "D01":
