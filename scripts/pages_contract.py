@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+import json
+from pathlib import Path
 from datetime import datetime
 from types import MappingProxyType
 
@@ -17,12 +19,68 @@ TARGETS = {
 # select an allowed canonical checkout/API name. Never use rename as 403 fallback.
 W01_NAMES = frozenset(("llhzx2018/site-products", "llhzx2018/site-web"))
 
-# New site identities are separate from legacy request targets. Merely adding
-# an entry here cannot enable any existing deployment or provider workflow.
-WEB01_SITES = MappingProxyType({
-    "W01_APP": ("app", "vf-app", "app-v", True),
-    "W01_DEV": ("dev", "vf-dev", "dev-v", False),
-})
+# One reviewed static deployment registry. Target labels are identifiers,
+# never arbitrary Provider URLs, repository names or credentials from requests.
+def load_site_config(raw):
+    def need(ok):
+        if not ok:
+            raise ValueError("PAGES_TARGET_REGISTRY")
+    def pairs(items):
+        result = {}
+        for k, v in items:
+            need(k not in result)
+            result[k] = v
+        return result
+    data = json.loads(raw, object_pairs_hook=pairs)
+    need(type(data) is dict and set(data) == {"schema","sites"}
+         and data["schema"] == "vf.pages.targets/1" and type(data["sites"]) is list
+         and 0 < len(data["sites"]) <= 100)
+    result, ids, projects, domains, repos = {}, set(), set(), set(), {}
+    fields = {"target","site_id","repository","repository_id","pages_project",
+              "custom_domain","source_dir","sync_policy","profile","hold_prefix",
+              "gov_policy","native_workflow","verifier"}
+    def match(value, pattern):
+        return isinstance(value,str) and re.fullmatch(pattern,value) is not None
+    for row in data["sites"]:
+        need(type(row) is dict and set(row) == fields)
+        t, sid, project, domain = (row[k] for k in ("target","site_id","pages_project","custom_domain"))
+        need(match(t,r"[A-Z][A-Z0-9_]{2,39}") and t not in result and t not in TARGETS
+             and match(sid,r"[a-z][a-z0-9-]{0,23}") and sid not in ids
+             and match(project,r"vf-[a-z][a-z0-9-]{0,30}") and project != "vf-ui" and project not in projects
+             and match(domain,r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
+             and not domain.endswith(".pages.dev") and domain != "ui.lanlihong.com" and domain not in domains)
+        repo, rid = row["repository"], row["repository_id"]
+        need(match(repo,r"llhzx2018/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+             and repo not in (REPO,"llhzx2018/gov-doc","llhzx2018/dev-ui")
+             and type(rid) is int and rid > 0 and all((repo == k) == (rid == v) for k,v in repos.items()))
+        need(match(row["source_dir"],r"sites/"+re.escape(sid)+r"/(?:source|portal)")
+             and match(row["gov_policy"],r"projects/current/[A-Za-z0-9_]+/02_CURRENT\.md")
+             and match(row["hold_prefix"],r"[A-Z][A-Z0-9]{1,15}")
+             and match(row["verifier"],r"tests/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.mjs")
+             and (row["native_workflow"] is None or match(row["native_workflow"],r"[A-Za-z0-9_-]+\.yml"))
+             and row["profile"] in ("catalog","compiled","static")
+             and row["sync_policy"] in ("manual-reviewed-catalog","release-only")
+             and (row["profile"] == "catalog") == (row["sync_policy"] == "manual-reviewed-catalog"))
+        # APP's catalog is a product-specific producer, not the generic static uploader.
+        need(row["profile"] != "catalog" or t == "W01_APP")
+        ids.add(sid); projects.add(project); domains.add(domain); repos[repo] = rid
+        result[t] = MappingProxyType(dict(row))
+    return MappingProxyType(result)
+
+
+SITE_CONFIG = load_site_config((Path(__file__).resolve().parents[1]/"ops/pages/targets.json").read_text(encoding="utf-8"))
+
+def site_config(target):
+    if target not in SITE_CONFIG:
+        raise ValueError("UNREGISTERED_PAGES_TARGET")
+    return SITE_CONFIG[target]
+
+def site_bindings(registry):
+    return MappingProxyType({key:(r["site_id"],r["pages_project"],r["site_id"]+"-v",
+                                  r["sync_policy"]=="manual-reviewed-catalog")
+                             for key,r in registry.items()})
+
+WEB01_SITES = site_bindings(SITE_CONFIG)
 
 
 def web01_site_binding(target, version):
@@ -31,16 +89,18 @@ def web01_site_binding(target, version):
         r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version),
         "WEB01_FORMAL_VERSION")
     site, project, prefix, hourly = WEB01_SITES[target]
+    row = site_config(target)
     tag = prefix + version
-    return {"target": target, "site_id": site, "repository": "llhzx2018/site-web",
-            "repository_id": TARGETS["W01"][1], "pages_project": project,
+    return {"target": target, "site_id": site, "repository": row["repository"],
+            "repository_id": row["repository_id"], "pages_project": project,
             "tag": tag, "asset_name": "vf-" + site + "-site-" + tag + ".zip",
             "hourly": hourly}
 
 
 def verified_repository(target, metadata):
     if target in WEB01_SITES:
-        expected, repository_id = "llhzx2018/site-web", TARGETS["W01"][1]
+        row = site_config(target)
+        expected, repository_id = row["repository"], row["repository_id"]
     else:
         require(target in TARGETS, "OWNING_TARGET")
         expected, repository_id, _ = TARGETS[target]
@@ -64,7 +124,7 @@ FIELDS = ("target", "action", "version", "source", "tree", "release", "asset",
           "bytes", "sha256", "pr", "gov", "owning", "control")
 
 DIRECT_STATIC_REQUEST = re.compile(
-    rf"VF-S03-PAGES-V1 TARGET=(W01_DEV) ACTION=(deploy)"
+    rf"VF-S03-PAGES-V1 TARGET=([A-Z][A-Z0-9_]{{2,39}}) ACTION=(deploy)"
     rf" VERSION=((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
     rf" SOURCE=({HEX}) TREE=({HEX}) BYTES=([1-9][0-9]{{0,8}})"
     rf" SHA256=([a-f0-9]{{64}}) HOLD=({HEX}) GOV=({HEX}) OWNING=({HEX})"

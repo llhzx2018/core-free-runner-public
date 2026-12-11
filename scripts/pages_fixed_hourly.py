@@ -36,7 +36,7 @@ def authority():
     for key,value in (("gov",gov),("owning",owning)):
         require(q.get(key,value)==value and os.environ.get("EXPECTED_"+key.upper(),value)==value,"HOURLY_AUTHORITY_DRIFT")
         q[key]=value
-    marker="S03_FIXED_PAGES_CONTROL="+q["control"]+":"+q["fixed_tree"]
+    marker=runtime.web01_fixed_marker(q) if q.get("shared_manual") else "S03_FIXED_PAGES_CONTROL="+q["control"]+":"+q["fixed_tree"]
     policy=runtime.text_file(runtime.GOV,POLICY,gov)
     require(marker in policy.splitlines() and "P10_AUTO_PAGES_AUTHORIZATION: ACTIVE" in policy.splitlines(),"HOURLY_GOV_AUTHORITY")
     for path in ("docs/authority/CURRENT.md","docs/authority/ACCEPTANCE_MATRIX.md"):
@@ -114,6 +114,20 @@ def projection_blobs(source):
     paths=("src/sync",)
     return [runtime.command("W01_PROJECTION_TREE",["git","-C",str(source),"rev-parse","HEAD:"+p]).decode().strip() for p in paths]
 
+def retained_template(q,source,current,policy):
+    prefix="S03_WEB01_APP_RETAINED_TEMPLATE="
+    rows=[l for l in current.splitlines() if l.startswith(prefix)]
+    other=[l for l in policy.splitlines() if l.startswith(prefix)]
+    if not rows and not other:
+        return None
+    require(q.get("shared_manual") is True and q["target"]=="W01_APP" and
+            len(rows)==1 and rows==other,"RETAINED_TEMPLATE_AUTHORITY")
+    m=re.fullmatch(r"([0-9a-f]{40}):([0-9a-f]{40}):([0-9a-f]{40}):([0-9]+\.[0-9]+\.[0-9]+):([1-9][0-9]{0,19}):([0-9a-f]{64})",rows[0][len(prefix):])
+    require(m is not None and m[1]==source,"RETAINED_TEMPLATE_CANONICAL_SOURCE")
+    require(not any(l.startswith("S03_WEB01_APP_DEPLOYED_TEMPLATE=") for doc in (current,policy) for l in doc.splitlines()),
+            "RETAINED_TEMPLATE_AMBIGUOUS")
+    return dict(zip(("source","tree","hold","version","bytes","sha256"),m.groups()),delivery_mode="retained-static")
+
 def prepare(source_root):
     q,current,policy=authority()
     source=os.environ["CANONICAL_SOURCE"]
@@ -122,60 +136,73 @@ def prepare(source_root):
     approved_projection(current,policy,projection_blobs(source_root))
     base=runtime.repo_path(W01)
     runtime.require_ancestor(W01,source,q["owning"])
-    tags=runtime.command("W01_SOURCE_TAGS",["git","-C",str(source_root),"tag","--points-at",source]).decode().splitlines()
-    new=q["target"]=="W01_APP"
-    prefix="app-v" if new else "v"
-    tags=[x for x in tags if re.fullmatch(prefix+r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",x)]
-    require(len(tags)==1,"HOURLY_UNIQUE_FORMAL_TAG")
-    tag=tags[0];release=runtime.gh(base+"/releases/tags/"+tag)
-    name="vf-app-site-"+tag+".zip"; assets=[x for x in release.get("assets",[]) if x.get("name")==name]
-    require(len(assets)==1,"HOURLY_EXACT_SITE_ASSET")
-    asset=assets[0];commit=runtime.gh(base+"/git/commits/"+source)
-    q.update({"version":tag[len(prefix):],"source":source,"tree":commit["tree"]["sha"],"release":str(release["id"]),
-              "asset":str(asset["id"]),"bytes":str(asset["size"]),"sha256":str(asset["digest"])[7:]})
-    require(marker(q) in current.splitlines() and marker(q) in policy.splitlines(),"HOURLY_PRIOR_FORMAL_ONLINE_PROOF_REQUIRED")
-    if new:
+    retained=retained_template(q,source,current,policy)
+    if retained is not None:
+        q.update(retained)
         q.update(web01_site_binding(q["target"],q["version"]))
-        rows=[line for line in current.splitlines() if re.fullmatch(r"S03_WEB01_APP_RELEASE_PR=[1-9][0-9]{0,9}",line)]
-        require(len(rows)==1 and rows[0] in policy.splitlines(),"HOURLY_APP_FORMAL_PR")
-        q["pr"]=rows[0].split("=")[1]
-        verify_release(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release,
-                       runtime.gh(base+"/pulls/"+q["pr"]))
+        private=ROOT/"issued";private.mkdir(mode=0o700)
+        runtime.retained_original(q,private)
+        files=checked_site(q,private/q["asset_name"])
+        receipt=ROOT/"web01-runtime-receipt.json"
+        receipt.write_text(json.dumps(verify_web01_original_sidecars(q,files,private),sort_keys=True))
+        receipt.chmod(0o600)
+        runtime.verify_web01_owning_receipt(q,source_root,receipt)
+        env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
     else:
-        verify_release_metadata(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release)
-        w01_inventory(q)
-    private=ROOT/"issued";private.mkdir(mode=0o700)
-    names={name,"RELEASE_PROVENANCE.json","SHA256SUMS"}
-    if new: names.add("site-manifest.json")
-    args=["gh","release","download",tag,"--repo",base.removeprefix("repos/"),"--dir",str(private)]
-    for n in sorted(names):args.extend(["--pattern",n])
-    runtime.command("W01_ORIGINAL_DOWNLOAD",args)
-    require({x.name for x in private.iterdir()}==names,"HOURLY_ISSUED_ASSETS")
-    for n in names:
-        rows=[x for x in release["assets"] if x.get("name")==n and x.get("state")=="uploaded"]
-        data=(private/n).read_bytes()
-        require(len(rows)==1 and rows[0].get("size")==len(data) and rows[0].get("digest")=="sha256:"+digest(data),"HOURLY_ORIGINAL_BYTES")
-    provenance=json.loads((private/"RELEASE_PROVENANCE.json").read_text())
-    if not new:
-        require(all(provenance.get(k)==v for k,v in {"source":source,"tree":q["tree"],"version":q["version"],
-                 "asset":name,"bytes":int(q["bytes"]),"sha256":q["sha256"]}.items()),"HOURLY_PROVENANCE")
-    issued_source=ROOT/"issued-source"
-    runtime.command("W01_ISSUED_TREE",["git","-C",str(source_root),"worktree","add","--detach",str(issued_source),source])
-    require(runtime.command("W01_ISSUED_TREE",["git","-C",str(issued_source),"rev-parse","HEAD^{tree}"]).decode().strip()==q["tree"],"HOURLY_SOURCE_TREE")
-    metadata=ROOT/"release-metadata.json";metadata.write_text(json.dumps(release))
-    env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
-    if not new:
-        env["P10_ISSUED_SOURCE_ROOT"]=str(issued_source/"src/site")
-        runtime.command("W01_OWNING_ISSUED_VERIFY",[sys.executable,"-B","src/sync/issued_template.py",str(metadata),str(private/name)],cwd=source_root,env=env)
-    files=checked_site(q,private/name)
-    if new:
-        # Runtime API metadata stays outside the immutable four-asset directory.
-        runtime_receipt = verify_web01_original_sidecars(q,files,private)
-        receipt_path = ROOT / "web01-runtime-receipt.json"
-        with receipt_path.open("x") as stream:
-            json.dump(runtime_receipt,stream,sort_keys=True)
-        receipt_path.chmod(0o600)
-        runtime.verify_web01_owning_receipt(q,issued_source,receipt_path)
+        tags=runtime.command("W01_SOURCE_TAGS",["git","-C",str(source_root),"tag","--points-at",source]).decode().splitlines()
+        new=q["target"]=="W01_APP"
+        prefix="app-v" if new else "v"
+        tags=[x for x in tags if re.fullmatch(prefix+r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",x)]
+        require(len(tags)==1,"HOURLY_UNIQUE_FORMAL_TAG")
+        tag=tags[0];release=runtime.gh(base+"/releases/tags/"+tag)
+        name="vf-app-site-"+tag+".zip"; assets=[x for x in release.get("assets",[]) if x.get("name")==name]
+        require(len(assets)==1,"HOURLY_EXACT_SITE_ASSET")
+        asset=assets[0];commit=runtime.gh(base+"/git/commits/"+source)
+        q.update({"version":tag[len(prefix):],"source":source,"tree":commit["tree"]["sha"],"release":str(release["id"]),
+                  "asset":str(asset["id"]),"bytes":str(asset["size"]),"sha256":str(asset["digest"])[7:]})
+        require(marker(q) in current.splitlines() and marker(q) in policy.splitlines(),"HOURLY_PRIOR_FORMAL_ONLINE_PROOF_REQUIRED")
+        if new:
+            q.update(web01_site_binding(q["target"],q["version"]))
+            rows=[line for line in current.splitlines() if re.fullmatch(r"S03_WEB01_APP_RELEASE_PR=[1-9][0-9]{0,9}",line)]
+            require(len(rows)==1 and rows[0] in policy.splitlines(),"HOURLY_APP_FORMAL_PR")
+            q["pr"]=rows[0].split("=")[1]
+            verify_release(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release,
+                           runtime.gh(base+"/pulls/"+q["pr"]))
+        else:
+            verify_release_metadata(q,runtime.gh(base),runtime.gh(base+"/git/ref/tags/"+tag),commit,release)
+            w01_inventory(q)
+        private=ROOT/"issued";private.mkdir(mode=0o700)
+        names={name,"RELEASE_PROVENANCE.json","SHA256SUMS"}
+        if new: names.add("site-manifest.json")
+        args=["gh","release","download",tag,"--repo",base.removeprefix("repos/"),"--dir",str(private)]
+        for n in sorted(names):args.extend(["--pattern",n])
+        runtime.command("W01_ORIGINAL_DOWNLOAD",args)
+        require({x.name for x in private.iterdir()}==names,"HOURLY_ISSUED_ASSETS")
+        for n in names:
+            rows=[x for x in release["assets"] if x.get("name")==n and x.get("state")=="uploaded"]
+            data=(private/n).read_bytes()
+            require(len(rows)==1 and rows[0].get("size")==len(data) and rows[0].get("digest")=="sha256:"+digest(data),"HOURLY_ORIGINAL_BYTES")
+        provenance=json.loads((private/"RELEASE_PROVENANCE.json").read_text())
+        if not new:
+            require(all(provenance.get(k)==v for k,v in {"source":source,"tree":q["tree"],"version":q["version"],
+                     "asset":name,"bytes":int(q["bytes"]),"sha256":q["sha256"]}.items()),"HOURLY_PROVENANCE")
+        issued_source=ROOT/"issued-source"
+        runtime.command("W01_ISSUED_TREE",["git","-C",str(source_root),"worktree","add","--detach",str(issued_source),source])
+        require(runtime.command("W01_ISSUED_TREE",["git","-C",str(issued_source),"rev-parse","HEAD^{tree}"]).decode().strip()==q["tree"],"HOURLY_SOURCE_TREE")
+        metadata=ROOT/"release-metadata.json";metadata.write_text(json.dumps(release))
+        env={k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ}
+        if not new:
+            env["P10_ISSUED_SOURCE_ROOT"]=str(issued_source/"src/site")
+            runtime.command("W01_OWNING_ISSUED_VERIFY",[sys.executable,"-B","src/sync/issued_template.py",str(metadata),str(private/name)],cwd=source_root,env=env)
+        files=checked_site(q,private/name)
+        if new:
+            # Runtime API metadata stays outside the immutable four-asset directory.
+            runtime_receipt = verify_web01_original_sidecars(q,files,private)
+            receipt_path = ROOT / "web01-runtime-receipt.json"
+            with receipt_path.open("x") as stream:
+                json.dump(runtime_receipt,stream,sort_keys=True)
+            receipt_path.chmod(0o600)
+            runtime.verify_web01_owning_receipt(q,issued_source,receipt_path)
     for n,data in files.items():
         if n not in ("_headers","catalog.json"):
             require(web_file(n)==data,"HOURLY_ONLINE_TEMPLATE_DRIFT")
@@ -198,17 +225,30 @@ def prepare(source_root):
     verify_handoff(q,handoff/"site",manifest,digest(raw))
     # Recheck authorities before any data leaves the private preparation job.
     authority()
-    for k in ("version","source","tree","release","asset","bytes","sha256"):
+    for k in ("version","source","tree","bytes","sha256"):
+        runtime.put_output(k,q[k])
+    retained=q.get("delivery_mode")=="retained-static"
+    runtime.put_output("delivery_mode","retained-static" if retained else "release")
+    for k in (("hold",) if retained else ("release","asset")):
         runtime.put_output(k,q[k])
     runtime.put_output("manifest_sha",digest(raw));runtime.put_output("old_catalog",digest(old))
     print("W01_APPROVED_PUBLIC_DATA_ONLY=PASS")
 
 def load_stage():
     q=sync_request()
-    for key in ("version","source","tree","release","asset","bytes","sha256"):
+    for key in ("version","source","tree","bytes","sha256"):
         q[key]=os.environ[key.upper()]
+    mode=os.environ.get("DELIVERY_MODE","release")
+    require(mode in ("release","retained-static"),"SYNC_DELIVERY_MODE")
+    if mode=="retained-static":
+        require(q.get("shared_manual") is True and re.fullmatch(r"[0-9a-f]{40}",os.environ.get("HOLD","")),"SYNC_RETAINED_HOLD")
+        q.update(delivery_mode=mode,hold=os.environ["HOLD"])
+    else:
+        for key in ("release","asset"):
+            q[key]=os.environ[key.upper()]
+            require(re.fullmatch(r"[1-9][0-9]{0,19}",q[key]),"SYNC_RELEASE_ID")
     require(re.fullmatch(r"[0-9a-f]{40}",q["source"]) and re.fullmatch(r"[0-9a-f]{40}",q["tree"]) and
-            re.fullmatch(r"[0-9a-f]{64}",q["sha256"]) and all(re.fullmatch(r"[1-9][0-9]{0,19}",q[k]) for k in ("release","asset","bytes")),"HOURLY_PLAN")
+            re.fullmatch(r"[0-9a-f]{64}",q["sha256"]) and re.fullmatch(r"[1-9][0-9]{0,19}",q["bytes"]),"HOURLY_PLAN")
     if q["target"]=="W01_APP": q.update(web01_site_binding(q["target"],q["version"]))
     handoff=ROOT/"handoff";require({p.name for p in handoff.iterdir()}=={"site","manifest.json"},"HOURLY_HANDOFF_INVENTORY")
     path=handoff/"manifest.json";require(path.is_file() and not path.is_symlink(),"HOURLY_MANIFEST")
