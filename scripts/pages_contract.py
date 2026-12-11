@@ -64,7 +64,7 @@ FIELDS = ("target", "action", "version", "source", "tree", "release", "asset",
           "bytes", "sha256", "pr", "gov", "owning", "control")
 
 DIRECT_STATIC_REQUEST = re.compile(
-    rf"VF-S03-PAGES-V1 TARGET=(W01_APP|W01_DEV) ACTION=(deploy)"
+    rf"VF-S03-PAGES-V1 TARGET=(W01_DEV) ACTION=(deploy)"
     rf" VERSION=((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
     rf" SOURCE=({HEX}) TREE=({HEX}) BYTES=([1-9][0-9]{{0,8}})"
     rf" SHA256=([a-f0-9]{{64}}) HOLD=({HEX}) GOV=({HEX}) OWNING=({HEX})"
@@ -106,8 +106,7 @@ def parse_direct_static_request(body):
 
 
 def parse_deploy_request(body):
-    if isinstance(body, str) and " TARGET=W01_" in body and " HOLD=" in body:
-        return parse_direct_static_request(body)
+    # Mutable legacy main is not the fixed-tag production admission.
     return parse_request(body)
 
 
@@ -161,7 +160,7 @@ def validate_event(event, context, live_comment, now, designated_pr, parser=pars
 
 
 def parse_probe(body):
-    match = re.fullmatch(r"VF-S03-PAGES-READONLY-V1 TARGET=(D01|W01|W01_APP|W01_DEV) CONTROL=([a-f0-9]{40})", body) if isinstance(body, str) else None
+    match = re.fullmatch(r"VF-S03-PAGES-READONLY-V1 TARGET=(D01|W01) CONTROL=([a-f0-9]{40})", body) if isinstance(body, str) else None
     require(match, "EXACT_READONLY_REQUEST")
     require(match[1] != "D01", "DEV01_PUBLIC_PAGES_RETIRED")
     return {"target": match[1], "control": match[2]}

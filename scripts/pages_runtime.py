@@ -308,6 +308,17 @@ def prove_d01_identity():
     verify_d01_adopted_case(q, release)
 
 
+def web01_fixed_marker(q):
+    require(q.get("fixed_kind") in ("probe","deploy","sync"), "WEB01_FIXED_MODE")
+    if q.get("delivery_mode") == "retained-static":
+        require(q.get("target") == "W01_DEV" and q["fixed_kind"] in ("probe","deploy"),
+                "WEB01_DIRECT_STATIC_MODE")
+        prefix = "S03_WEB01_DEV_DIRECT_CONTROL="
+    else:
+        prefix = "S03_FIXED_PAGES_CONTROL="
+    return prefix + q["control"] + ":" + q["fixed_tree"]
+
+
 def recheck_web01_adoption(q):
     require(q.get("target") in WEB01_SITES, "WEB01_SITE_MODE")
     marker = "S03_WEB01_SITE_ADOPTED=" + q["site_id"] + ":" + q["pages_project"]
@@ -316,16 +327,18 @@ def recheck_web01_adoption(q):
     acceptance = text_file(q["repository"], "docs/authority/ACCEPTANCE_MATRIX.md", q["owning"])
     documents = (gov, owning, acceptance)
     require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
-    if q.get("delivery_mode") == "retained-static":
-        require(q.get("action") == "deploy", "WEB01_DIRECT_STATIC_ACTION")
-    else:
-        require(q.get("fixed_kind") in ("probe","deploy","sync"), "WEB01_FIXED_MODE")
-        control_marker = "S03_FIXED_PAGES_CONTROL=" + q["control"] + ":" + q["fixed_tree"]
-        require(all([line for line in doc.splitlines() if line.startswith("S03_FIXED_PAGES_CONTROL=")]
-                    == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
-    if q.get("delivery_mode") == "retained-static" or q.get("fixed_kind") in ("deploy","sync"):
+    direct = q.get("delivery_mode") == "retained-static"
+    control_marker = web01_fixed_marker(q)
+    prefix = control_marker.split("=",1)[0] + "="
+    require(all([line for line in doc.splitlines() if line.startswith(prefix)]
+                == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
+    if q["fixed_kind"] in ("deploy","sync"):
         identity = "S03_WEB01_PROJECT=" + q["site_id"] + ":" + q["project_sha256"]
-        writer = "S03_WEB01_WRITER_ACTIVE=" + q["site_id"]
+        writer = "S03_WEB01_WRITER_ACTIVE=" + ("dev-static" if direct else q["site_id"])
+        if direct:
+            require(q.get("action") == "deploy" and
+                    all("S03_WEB01_WRITER_ACTIVE=dev" not in doc.splitlines() for doc in documents),
+                    "WEB01_DEV_LEGACY_WRITER_NOT_RETIRED")
         require(all(identity in doc.splitlines() and writer in doc.splitlines() for doc in documents),
                 "WEB01_PROVIDER_AND_WRITER_ADOPTION")
         rows = [line for line in owning.splitlines() if re.fullmatch(r"S03_WEB01_ONLINE_VERIFIER=[a-f0-9]{40}", line)]
@@ -591,6 +604,9 @@ def verify_canonical(p, source):
 
 def deploy(before_write=None):
     q, site = check_handoff()
+    if q.get("delivery_mode") == "retained-static":
+        require(q.get("target") == "W01_DEV" and q.get("fixed_kind") == "deploy"
+                and before_write is not None, "DIRECT_STATIC_FIXED_ADMISSION_REQUIRED")
     account, token = os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN")
     target = q["target"]
     p = _read_project(target, account, token)

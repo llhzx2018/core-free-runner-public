@@ -3,7 +3,7 @@ from pathlib import Path
 import yaml
 from scripts.check_pages_preflight import StrictLoader
 from scripts.pages_runtime import require_branch, unique_run, verify_canonical, require_d01_exact, D01_EXACT, valid_probe_run
-from scripts.pages_contract import parse_probe, parse_direct_static_request
+from scripts.pages_contract import parse_probe, parse_direct_static_request, parse_deploy_request
 from scripts.check_pages_preflight import inspect_workflow
 
 
@@ -147,8 +147,8 @@ export function publicFiles(site) {
             parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=D01 CONTROL=" + sha)
         q = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL=" + sha)
         self.assertEqual(q["target"], "W01")
-        dev = parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01_DEV CONTROL=" + sha)
-        self.assertEqual(dev["target"], "W01_DEV")
+        with self.assertRaises(ValueError):
+            parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01_DEV CONTROL=" + sha)
         with self.assertRaises(ValueError):
             parse_probe("VF-S03-PAGES-READONLY-V1 TARGET=W01 CONTROL=" + sha + " ACTION=deploy")
         run = {"head_sha": sha, "event": "issue_comment", "status": "completed", "conclusion": "success",
@@ -171,6 +171,10 @@ export function publicFiles(site) {
         self.assertNotIn("release",q)
         self.assertNotIn("asset",q)
         self.assertNotIn("pr",q)
+        with self.assertRaises(ValueError):
+            parse_deploy_request(body)
+        with self.assertRaises(ValueError):
+            parse_direct_static_request(body.replace("TARGET=W01_DEV", "TARGET=W01_APP"))
         for changed in (body.replace(" TARGET=W01_DEV "," TARGET=W01 "),
                         body+" RELEASE=1", body.replace(" BYTES=1347492 "," BYTES=0 ")):
             with self.assertRaises(ValueError):
@@ -222,6 +226,16 @@ class Web01ExecutionTest(unittest.TestCase):
             docs[index] = "S03_WEB01_WRITER_ACTIVE=app"
             with self.assertRaisesRegex(ValueError, "WEB01_APP_WRITER_CUTOVER"):
                 require_legacy_w01_writer(docs)
+
+    def test_retained_static_mutable_route_denied_before_provider_read(self):
+        from unittest.mock import patch
+        from scripts import pages_runtime as r
+        q={"target":"W01_DEV","delivery_mode":"retained-static"}
+        with patch.object(r,"check_handoff",return_value=(q,Path("/nonexistent"))), \
+             patch.object(r,"_read_project") as provider:
+            with self.assertRaisesRegex(ValueError,"DIRECT_STATIC_FIXED_ADMISSION_REQUIRED"):
+                r.deploy()
+            provider.assert_not_called()
 
     def test_wrong_provider_or_rollback_baseline_denied_before_upload(self):
         from unittest.mock import patch
