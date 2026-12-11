@@ -16,7 +16,7 @@ import sys
 from urllib.parse import urlencode, quote
 from urllib.request import Request, build_opener
 
-from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, W01_NAMES, WEB01_SITES, web01_site_binding, verified_repository, require, validate_event, parse_probe
+from scripts.pages_contract import REPO, REPO_ID, OWNER, OWNER_ID, TARGETS, W01_NAMES, WEB01_SITES, SITE_CONFIG, site_config, web01_site_binding, verified_repository, require, validate_event, parse_probe, parse_deploy_request
 from scripts.pages_release_admission import (checked_site, digest, handoff_manifest,
                                              verify_handoff, verify_release, verify_release_metadata, verify_web01_build_manifest, verify_web01_original_sidecars)
 from scripts.pages_readonly_target import _read_project, deployment_inventory, NoRedirect, project_identity
@@ -60,6 +60,12 @@ def canonical_repository(repo):
         require(verified_repository("W01", gh("repos/" + name)) == name,
                 "OWNING_CANONICAL_NAME_DRIFT")
         return name
+    registered = [t for t,row in SITE_CONFIG.items() if row["repository"] == repo]
+    if registered:
+        target = registered[0]
+        name = verified_repository(target, gh("repositories/" + str(site_config(target)["repository_id"])))
+        require(verified_repository(target, gh("repos/" + name)) == name, "OWNING_CANONICAL_NAME_DRIFT")
+        return name
     require(repo in {REPO, GOV, TARGETS["D01"][0]}, "FIXED_REPO")
     return repo
 
@@ -72,10 +78,24 @@ def current(repo):
     return gh(repo_path(repo) + "/git/ref/heads/main")["object"]["sha"]
 
 
+def raw_file(repo, path, ref):
+    api = repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref
+    data = gh(api)
+    require(data.get("type") == "file" and isinstance(data.get("sha"), str)
+            and re.fullmatch(r"[a-f0-9]{40}", data["sha"]), "REPOSITORY_FILE")
+    if data.get("encoding") == "base64" and isinstance(data.get("content"), str) and data["content"]:
+        raw = base64.b64decode(data["content"])
+    else:
+        env={k:v for k,v in os.environ.items() if k not in ("CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN")}
+        raw = command("GITHUB_RAW_FILE", ["gh", "api", "-H",
+                      "Accept: application/vnd.github.raw+json", api], env=env)
+    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    require(data.get("sha") == blob, "REPOSITORY_FILE_BLOB")
+    return raw
+
+
 def text_file(repo, path, ref):
-    data = gh(repo_path(repo) + "/contents/" + quote(path, safe="/") + "?ref=" + ref)
-    require(data.get("type") == "file" and data.get("encoding") == "base64", "AUTHORITY_FILE")
-    return base64.b64decode(data["content"]).decode("utf-8")
+    return raw_file(repo, path, ref).decode("utf-8")
 
 
 def put_output(key, value):
@@ -186,7 +206,8 @@ def require_probe(q):
 
 def intake():
     event, live, ctx = trusted_context(WORKFLOW)
-    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR)
+    q = validate_event(event, ctx, live, datetime.now(timezone.utc), CONTROL_PR,
+                       parser=parse_deploy_request)
     if q["target"] == "D01":
         require_d01_exact(q)
     check_single_comment(event, WORKFLOW, "VF-S03-PAGES-V1")
@@ -200,6 +221,7 @@ def intake():
         path.chmod(0o600)
     for key in ("target", "repository", "source", "tree", "owning"):
         put_output(key, q[key])
+    put_output("checkout_ref", q["owning"] if q.get("delivery_mode") == "retained-static" else q["source"])
     print("FRESH_EXACT_OWNER_SINGLE_RUN=PASS")
 
 
@@ -292,30 +314,54 @@ def prove_d01_identity():
     verify_d01_adopted_case(q, release)
 
 
+def web01_fixed_marker(q):
+    if q.get("shared_manual") is True:
+        require(q.get("target")=="W01_APP" and q.get("fixed_kind")=="sync","SHARED_MANUAL_MODE")
+        return "S03_PAGES_SHARED_MAIN=YES"
+    require(q.get("fixed_kind") in ("probe","deploy","sync"), "WEB01_FIXED_MODE")
+    if q.get("delivery_mode") == "retained-static":
+        require(q.get("target") in WEB01_SITES and q["fixed_kind"] in ("probe","deploy"),
+                "WEB01_DIRECT_STATIC_MODE")
+        return "S03_PAGES_SHARED_MAIN=YES"
+    else:
+        prefix = "S03_FIXED_PAGES_CONTROL="
+    return prefix + q["control"] + ":" + q["fixed_tree"]
+
+
 def recheck_web01_adoption(q):
-    require(q.get("target") in WEB01_SITES and q.get("fixed_kind") in ("probe","deploy","sync"),
-            "WEB01_FIXED_MODE")
+    require(q.get("target") in WEB01_SITES, "WEB01_SITE_MODE")
     marker = "S03_WEB01_SITE_ADOPTED=" + q["site_id"] + ":" + q["pages_project"]
-    gov = text_file(GOV, "projects/current/P10_VF_App/02_CURRENT.md", q["gov"])
+    gov = text_file(GOV, site_config(q["target"])["gov_policy"], q["gov"])
     owning = text_file(q["repository"], "docs/authority/CURRENT.md", q["owning"])
     acceptance = text_file(q["repository"], "docs/authority/ACCEPTANCE_MATRIX.md", q["owning"])
     documents = (gov, owning, acceptance)
     require(all(marker in doc.splitlines() for doc in documents), "WEB01_SITE_ADOPTION_REQUIRED")
-    control_marker = "S03_FIXED_PAGES_CONTROL=" + q["control"] + ":" + q["fixed_tree"]
-    require(all([line for line in doc.splitlines() if line.startswith("S03_FIXED_PAGES_CONTROL=")]
+    direct = q.get("delivery_mode") == "retained-static" or q.get("shared_manual") is True
+    control_marker = web01_fixed_marker(q)
+    prefix = control_marker.split("=",1)[0] + "="
+    require(all([line for line in doc.splitlines() if line.startswith(prefix)]
                 == [control_marker] for doc in documents), "WEB01_EXCLUSIVE_FIXED_CONTROL")
+    if direct:
+        if site_config(q["target"])["profile"] == "catalog":
+            require(all("S03_WEB01_APP_SHARED_MANUAL=YES" in doc.splitlines() for doc in documents),
+                    "APP_RETAINED_SYNC_NOT_ADOPTED")
+        template_writer = "S03_WEB01_TEMPLATE_WRITER=" + q["site_id"] + ":shared-main"
+        require(all(template_writer in doc.splitlines() for doc in documents),"SHARED_TEMPLATE_WRITER_NOT_ADOPTED")
+        if site_config(q["target"])["profile"] != "catalog":
+            require(all("S03_WEB01_WRITER_ACTIVE="+q["site_id"] not in doc.splitlines() for doc in documents),
+                    "LEGACY_SITE_WRITER_NOT_RETIRED")
     if q["fixed_kind"] in ("deploy","sync"):
         identity = "S03_WEB01_PROJECT=" + q["site_id"] + ":" + q["project_sha256"]
-        writer = "S03_WEB01_WRITER_ACTIVE=" + q["site_id"]
-        require(all(identity in s.splitlines() and writer in s.splitlines() for s in documents),
+        writer = ("S03_WEB01_TEMPLATE_WRITER=" + q["site_id"] + ":shared-main" if direct else
+                  "S03_WEB01_WRITER_ACTIVE=" + q["site_id"])
+        require(all(identity in doc.splitlines() and writer in doc.splitlines() for doc in documents),
                 "WEB01_PROVIDER_AND_WRITER_ADOPTION")
-        rows = [s for s in owning.splitlines() if re.fullmatch(r"S03_WEB01_ONLINE_VERIFIER=[a-f0-9]{40}", s)]
+        rows = [line for line in owning.splitlines() if re.fullmatch(r"S03_WEB01_ONLINE_VERIFIER=[a-f0-9]{40}", line)]
         require(len(rows) == 1 and rows[0] in gov.splitlines() and rows[0] in acceptance.splitlines(),
                 "WEB01_ONLINE_VERIFIER_ADOPTION")
-        pinned_file(q["repository"], "tests/multisite.browser.mjs", q["owning"], rows[0].split("=")[1])
-        # Never authorize the immutable legacy W01 writer and its replacement simultaneously.
-        from scripts.pages_fixed_control import LEGACY_SOURCE
+        pinned_file(q["repository"], site_config(q["target"])["verifier"], q["owning"], rows[0].split("=")[1])
         if q["target"] == "W01_APP":
+            from scripts.pages_fixed_control import LEGACY_SOURCE
             require(not any(line.startswith("S03_FIXED_PAGES_CONTROL="+LEGACY_SOURCE+":")
                             for doc in documents for line in doc.splitlines()), "WEB01_LEGACY_CONTROL_STILL_ADOPTED")
 
@@ -334,9 +380,9 @@ def recheck_authority():
     require(current(GOV) == q["gov"] and current(repo) == q["owning"], "LIVE_AUTHORITY_DRIFT")
     root = text_file(GOV, "CURRENT.md", q["gov"])
     require("D01/W01 长期受控 S03 Pages 执行路径" in root, "GOV_PAGES_NOT_EFFECTIVE")
-    policy = "projects/current/P09_VF_UI/02_CURRENT.md" if q["target"] == "D01" else "projects/current/P10_VF_App/02_CURRENT.md"
+    policy = site_config(q["target"])["gov_policy"] if q["target"] in WEB01_SITES else ("projects/current/P09_VF_UI/02_CURRENT.md" if q["target"] == "D01" else "projects/current/P10_VF_App/02_CURRENT.md")
     gov_policy = text_file(GOV, policy, q["gov"])
-    require("S03 controlled Pages" in gov_policy, "GOV_PROJECT_PAGES")
+    require(("S03_PAGES_SHARED_MAIN=YES" in gov_policy.splitlines()) if q.get("delivery_mode")=="retained-static" else ("S03 controlled Pages" in gov_policy), "GOV_PROJECT_PAGES")
     owning_documents = [text_file(repo, path, q["owning"]) for path in
                         ("docs/authority/CURRENT.md", "docs/authority/ACCEPTANCE_MATRIX.md")]
     for document in owning_documents:
@@ -348,14 +394,51 @@ def recheck_authority():
             recheck_web01_adoption(q)
         require("S03_PAGES_WRITER_ACTIVE=YES" in
                 text_file(repo, "docs/authority/CURRENT.md", q["owning"]).splitlines(), "W01_WRITER_NOT_SWITCHED")
-        require(gh(base + "/actions/workflows/sync.yml").get("state") == "disabled_manually",
-                "W01_NATIVE_WRITER_NOT_DISABLED")
-        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
-            require(gh(base + "/actions/workflows/sync.yml/runs?" +
-                       urlencode({"status": status, "per_page": 1})).get("total_count") == 0,
-                    "W01_NATIVE_WRITER_ACTIVE")
+        native = site_config(q["target"])["native_workflow"] if q["target"] in WEB01_SITES else "sync.yml"
+        if native is not None:
+            require(gh(base + "/actions/workflows/" + native).get("state") == "disabled_manually",
+                    "W01_NATIVE_WRITER_NOT_DISABLED")
+            for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+                require(gh(base + "/actions/workflows/" + native + "/runs?" +
+                           urlencode({"status": status, "per_page": 1})).get("total_count") == 0,
+                        "W01_NATIVE_WRITER_ACTIVE")
     require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
     print("LIVE_EXACT_GOV_AND_OWNING=PASS")
+
+
+def retained_original(q,private):
+    """Exact retained original, used by deploy and already-canonical APP sync."""
+    repo=q["repository"]
+    base=repo_path(repo)
+    require(q.get("delivery_mode")=="retained-static" and q["target"] in WEB01_SITES,
+            "RETAINED_MODE")
+    require_ancestor(repo,q["source"],q["owning"])
+    source = gh(base + "/git/commits/" + q["source"])
+    require(source.get("sha") == q["source"] and source.get("tree", {}).get("sha") == q["tree"],
+            "DIRECT_STATIC_SOURCE_TREE")
+    hold = gh(base + "/commits/" + q["hold"])
+    parents = hold.get("parents") or []
+    require(hold.get("sha") == q["hold"] and len(parents) == 1
+            and parents[0].get("sha") == q["source"], "DIRECT_STATIC_HOLD_PARENT")
+    directory = site_config(q["target"])["hold_prefix"] + "_" + q["site_id"].upper() + "_" + q["version"].replace(".", "") + "_ORIGINALS"
+    names = {q["asset_name"], "RELEASE_PROVENANCE.json", "SHA256SUMS", "site-manifest.json"}
+    for name in names:
+        data = raw_file(repo, directory + "/" + name, q["hold"])
+        (private / name).write_bytes(data)
+        (private / name).chmod(0o600)
+    archive = private / q["asset_name"]
+    require(archive.stat().st_size == int(q["bytes"])
+            and digest(archive.read_bytes()) == q["sha256"], "DIRECT_STATIC_ORIGINAL_BYTES")
+    provenance = json.loads((private / "RELEASE_PROVENANCE.json").read_text())
+    require(provenance.get("schema") == "vf.web.formal-source/1"
+            and provenance.get("status") == "formal-eligible-not-issued"
+            and provenance.get("release_id") is None and provenance.get("asset_id") is None
+            and all(provenance.get(k) == v for k, v in {
+                "site_id": q["site_id"], "repository_id": q["repository_id"],
+                "source": q["source"], "tree": q["tree"], "version": q["version"],
+                "asset_name": q["asset_name"], "asset_bytes": int(q["bytes"]),
+                "asset_sha256": q["sha256"], "pages_project": q["pages_project"]}.items()),
+            "DIRECT_STATIC_PROVENANCE")
 
 
 def prepare_download():
@@ -363,39 +446,45 @@ def prepare_download():
     q = request()
     repo = q["repository"]
     base = repo_path(repo)
-    tag = web01_site_binding(q["target"], q["version"])["tag"] if q["target"] in WEB01_SITES else "v" + q["version"]
-    release = gh(base + "/releases/tags/" + tag)
-    if q["target"] == "D01" and (not q.get("fixed_kind") or all(q.get(k) == v for k,v in D01_EXACT.items())):
-        name = verify_d01_adopted_case(q, release)
-    else:
-        # All other versions/targets retain the normal live PR gate. No 403 fallback.
-        name = verify_release(q, gh(base), gh(base + "/git/ref/tags/" + tag),
-                              gh(base + "/git/commits/" + q["source"]), release,
-                              gh(base + "/pulls/" + q["pr"]))
     cmp = gh(base + "/compare/" + q["source"] + "..." + q["owning"])
     require(cmp.get("status") in ("ahead", "identical") and
             cmp.get("merge_base_commit", {}).get("sha") == q["source"], "SOURCE_NOT_MAIN_ANCESTOR")
     private = ROOT / "release"
     private.mkdir(mode=0o700)
-    names = {name, "RELEASE_PROVENANCE.json", "SHA256SUMS"}
-    if q["target"] == "D01":
-        names.add("vf-ui-registry-v" + q["version"] + ".zip")
-    if q["target"] in WEB01_SITES:
-        names.add("site-manifest.json")
-    args = ["gh", "release", "download", tag, "--repo", base.removeprefix("repos/"), "--dir", str(private)]
-    for n in sorted(names):
-        args.extend(["--pattern", n])
-    command("ORIGINAL_DOWNLOAD", args)
-    require({p.name for p in private.iterdir()} == names, "PRIVATE_ASSET_INVENTORY")
-    for n in names:
-        rows = [a for a in release["assets"] if a.get("name") == n and a.get("state") == "uploaded"]
-        data = (private / n).read_bytes()
-        require(len(rows) == 1 and rows[0].get("size") == len(data)
-                and rows[0].get("digest") == "sha256:" + digest(data), "REMOTE_ASSET_BYTES")
-    (ROOT / "release-metadata.json").write_text(json.dumps(release))
-    (ROOT / "release-name").write_text(name)
+
+    if q.get("delivery_mode") == "retained-static":
+        require(q["target"] in WEB01_SITES and q["action"] == "deploy", "DIRECT_STATIC_MODE")
+        retained_original(q,private)
+        (ROOT / "release-name").write_text(q["asset_name"])
+        print("RETAINED_STATIC_ORIGINAL_BYTES=PASS")
+    else:
+        tag = web01_site_binding(q["target"], q["version"])["tag"] if q["target"] in WEB01_SITES else "v" + q["version"]
+        release = gh(base + "/releases/tags/" + tag)
+        if q["target"] == "D01" and (not q.get("fixed_kind") or all(q.get(k) == v for k,v in D01_EXACT.items())):
+            name = verify_d01_adopted_case(q, release)
+        else:
+            name = verify_release(q, gh(base), gh(base + "/git/ref/tags/" + tag),
+                                  gh(base + "/git/commits/" + q["source"]), release,
+                                  gh(base + "/pulls/" + q["pr"]))
+        names = {name, "RELEASE_PROVENANCE.json", "SHA256SUMS"}
+        if q["target"] == "D01":
+            names.add("vf-ui-registry-v" + q["version"] + ".zip")
+        if q["target"] in WEB01_SITES:
+            names.add("site-manifest.json")
+        args = ["gh", "release", "download", tag, "--repo", base.removeprefix("repos/"), "--dir", str(private)]
+        for n in sorted(names):
+            args.extend(["--pattern", n])
+        command("ORIGINAL_DOWNLOAD", args)
+        require({p.name for p in private.iterdir()} == names, "PRIVATE_ASSET_INVENTORY")
+        for n in names:
+            rows = [a for a in release["assets"] if a.get("name") == n and a.get("state") == "uploaded"]
+            data = (private / n).read_bytes()
+            require(len(rows) == 1 and rows[0].get("size") == len(data)
+                    and rows[0].get("digest") == "sha256:" + digest(data), "REMOTE_ASSET_BYTES")
+        (ROOT / "release-metadata.json").write_text(json.dumps(release))
+        (ROOT / "release-name").write_text(name)
+        print("FORMAL_RELEASE_AND_ORIGINAL_REMOTE_BYTES=PASS")
     require(current(GOV) == q["gov"] and current(repo) == q["owning"], "AUTHORITY_ADVANCED")
-    print("FORMAL_RELEASE_AND_ORIGINAL_REMOTE_BYTES=PASS")
 
 
 def write_files(root, files):
@@ -453,17 +542,23 @@ def verify_web01_owning_receipt(q, source, receipt):
             "from site_lifecycle import validate_receipt;s=site_by_id(sys.argv[1]);"
             "assert s['pages_project']==sys.argv[2] and s['tag_prefix']==sys.argv[1]+'-v';"
             "assert s['sync_policy']==sys.argv[3];validate_receipt(s,json.load(open(sys.argv[4])));"
+            "assert s['source_dir']==sys.argv[5] and s['custom_domain']==sys.argv[6];"
             "print('WEB01_OWNING_CONTRACT=PASS')")
+    row = site_config(q["target"])
     result = command("WEB01_OWNING_CONTRACT",[sys.executable,"-B","-c",code,q["site_id"],q["pages_project"],
-                     "hourly-reviewed-catalog" if q["site_id"]=="app" else "release-only",str(receipt)],cwd=source,env=env)
+                     row["sync_policy"] if q.get("delivery_mode")=="retained-static" else ("hourly-reviewed-catalog" if q["site_id"]=="app" else "release-only"),str(receipt),row["source_dir"],row["custom_domain"]],cwd=source,env=env)
     require(result.strip()==b"WEB01_OWNING_CONTRACT=PASS","WEB01_OWNING_RECEIPT_PROOF")
 
 
 def prepare_stage(source):
     q = request()
-    require(command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip() == q["source"]
-            and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
-            "OWNING_SOURCE_IDENTITY")
+    head = command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip()
+    if q.get("delivery_mode") == "retained-static":
+        require(head == q["owning"], "OWNING_CURRENT_IDENTITY")
+    else:
+        require(head == q["source"]
+                and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
+                "OWNING_SOURCE_IDENTITY")
     archive = ROOT / "release" / (ROOT / "release-name").read_text()
     files = checked_site(q, archive)
     if q["target"] == "D01":
@@ -538,6 +633,9 @@ def verify_canonical(p, source):
 
 def deploy(before_write=None):
     q, site = check_handoff()
+    if q.get("delivery_mode") == "retained-static":
+        require(q.get("target") in WEB01_SITES and q.get("fixed_kind") == "deploy"
+                and before_write is not None, "DIRECT_STATIC_FIXED_ADMISSION_REQUIRED")
     account, token = os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN")
     target = q["target"]
     p = _read_project(target, account, token)
@@ -647,8 +745,12 @@ def browser_readback(source):
     elif q["target"] in WEB01_SITES:
         command("WEB01_BROWSER_DEPS",["npm","ci","--ignore-scripts","--no-audit","--no-fund"],cwd=source,env=env)
         command("WEB01_CHROMIUM",["npx","--no-install","playwright","install","--with-deps","chromium"],cwd=source,env=env)
-        result = command("WEB01_ONLINE_BROWSER",["node","tests/multisite.browser.mjs",q["site_id"],str(site),"--online","https://"+host],cwd=source,env=env)
-        require(result.strip() == ("WEB01_ONLINE_BROWSER=PASS;SITE="+q["site_id"]+";HOST="+host+";VIEWPORTS=390,768,1440").encode(),"WEB01_ONLINE_BROWSER_PROOF")
+        hosts=[host]
+        if q.get("delivery_mode")=="retained-static":
+            hosts.append(site_config(q["target"])["custom_domain"])
+        for checked_host in hosts:
+            result = command("WEB01_ONLINE_BROWSER",["node",site_config(q["target"])["verifier"],q["site_id"],str(site),"--online","https://"+checked_host],cwd=source,env=env)
+            require(result.strip() == ("WEB01_ONLINE_BROWSER=PASS;SITE="+q["site_id"]+";HOST="+checked_host+";VIEWPORTS=390,768,1440").encode(),"WEB01_ONLINE_BROWSER_PROOF")
     else:
         command("W01_BROWSER_DEPS", ["npm", "install", "--no-save", "--package-lock=false",
                 "--no-audit", "--no-fund", "playwright@1.65.1"], cwd=source, env=env)

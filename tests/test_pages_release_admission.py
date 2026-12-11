@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts.pages_contract import parse_request, parse_probe, web01_site_binding
+from scripts.pages_contract import parse_request, parse_probe, parse_direct_static_request, web01_site_binding
 from scripts.pages_release_admission import (verify_release, checked_site,
     handoff_manifest, verify_handoff)
 
@@ -107,7 +107,7 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.identity(repo={**self.repo, "full_name": "llhzx2018/site-products"})
 
-    def test_web01_new_targets_not_activated_in_legacy_paths(self):
+    def test_web01_new_targets_not_activated_in_legacy_release_request(self):
         for target in ("W01_APP", "W01_DEV"):
             self.web01(target)
             body = ("VF-S03-PAGES-V1 TARGET=" + target + " ACTION=deploy VERSION=0.8.4"
@@ -175,6 +175,48 @@ class PagesReleaseAdmissionTest(unittest.TestCase):
             self.assertEqual(verify_handoff(q,stage,handoff,sha),len(files))
             with self.assertRaises(ValueError): verify_handoff({**q,"release":"999"},stage,handoff,sha)
             with self.assertRaises(ValueError): checked_site({**q,"target":"W01_DEV"},archive)
+
+    def test_web01_dev_retained_static_originals_and_handoff(self):
+        from scripts.pages_release_admission import web01_receipt, verify_web01_build_manifest, verify_web01_original_sidecars, digest
+        self.web01("W01_DEV")
+        files={"index.html":b"noindex","robots.txt":b"Disallow: /",
+               "_headers":b"content-security-policy x-content-type-options noindex",
+               "release.json":json.dumps({"site_id":"dev","version":"0.8.4","status":"formal-eligible"}).encode(),
+               "assets/app.js":b"fixture","assets/theme.css":b"fixture"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            archive,q=self.archive(root,files)
+            q.update(delivery_mode="retained-static",hold="e"*40)
+            receipt=web01_receipt(q)
+            self.assertEqual(receipt["schema"],"vf.web.retained-static/1")
+            self.assertEqual(receipt["hold"],"e"*40)
+            provenance={"schema":"vf.web.formal-source/1","site_id":"dev",
+                        "repository_id":1482052934,"source":q["source"],"tree":q["tree"],
+                        "version":q["version"],"tag":"dev-v"+q["version"],
+                        "release_id":None,"asset_id":None,"asset_name":q["asset_name"],
+                        "asset_bytes":int(q["bytes"]),"asset_sha256":q["sha256"],
+                        "status":"formal-eligible-not-issued","repository":q["repository"],
+                        "pages_project":"vf-dev","publisher_action":"INDEPENDENT_EXACT_OWNER_GO_REQUIRED"}
+            manifest={"schema":"vf.web.candidate-public/1","site_id":"dev","version":q["version"],
+                      "status":"candidate","file_count":len(files),"bytes":int(q["bytes"]),
+                      "sha256":q["sha256"],
+                      "files":{n:{"bytes":len(data),"sha256":digest(data)} for n,data in files.items()}}
+            self.assertEqual(verify_web01_build_manifest(q,files,provenance,manifest),receipt)
+            package=root/"original";package.mkdir()
+            (package/q["asset_name"]).write_bytes(archive.read_bytes())
+            (package/"site-manifest.json").write_text(json.dumps(manifest))
+            (package/"RELEASE_PROVENANCE.json").write_text(json.dumps(provenance))
+            names=[q["asset_name"],"site-manifest.json","RELEASE_PROVENANCE.json"]
+            (package/"SHA256SUMS").write_text("".join(digest((package/n).read_bytes())+"  "+n+"\n" for n in names))
+            self.assertEqual(verify_web01_original_sidecars(q,files,package),receipt)
+            stage=root/"static";stage.mkdir()
+            for n,data in files.items():
+                p=stage/n;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data)
+            handoff=handoff_manifest(q,files)
+            self.assertEqual(handoff["delivery_mode"],"retained-static")
+            self.assertEqual(handoff["hold"],"e"*40)
+            sha=digest(json.dumps(handoff,sort_keys=True,separators=(",",":")).encode())
+            self.assertEqual(verify_handoff(q,stage,handoff,sha),len(files))
 
     def test_web01_dev_formal_identity_and_archive_isolation(self):
         self.web01("W01_DEV")
