@@ -208,6 +208,7 @@ def intake():
         path.chmod(0o600)
     for key in ("target", "repository", "source", "tree", "owning"):
         put_output(key, q[key])
+    put_output("checkout_ref", q["owning"] if q.get("delivery_mode") == "retained-static" else q["source"])
     print("FRESH_EXACT_OWNER_SINGLE_RUN=PASS")
 
 
@@ -502,9 +503,13 @@ def verify_web01_owning_receipt(q, source, receipt):
 
 def prepare_stage(source):
     q = request()
-    require(command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip() == q["source"]
-            and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
-            "OWNING_SOURCE_IDENTITY")
+    head = command("SOURCE_HEAD", ["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip()
+    if q.get("delivery_mode") == "retained-static":
+        require(head == q["owning"], "OWNING_CURRENT_IDENTITY")
+    else:
+        require(head == q["source"]
+                and command("SOURCE_TREE", ["git", "-C", str(source), "rev-parse", "HEAD^{tree}"]).decode().strip() == q["tree"],
+                "OWNING_SOURCE_IDENTITY")
     archive = ROOT / "release" / (ROOT / "release-name").read_text()
     files = checked_site(q, archive)
     if q["target"] == "D01":
