@@ -20,9 +20,9 @@ REPO_ID = 1334918847
 WORKFLOW = "shared-test-on-demand.yml"
 # Exact reviewed Draft workflow Git blob; will only dispatch when this blob
 # is independently observed on default main after separate Owner approval.
-REVIEWED_WORKFLOW_BLOB = "95b4cb2b92dc71ccd50a4f51b255ba5de6957967"
+REVIEWED_WORKFLOW_BLOB = "c3fa263d91427121de9c365665600830e7394e9f"
 OWNER = "llhzx2018"
-TEST_IDS = {"git-integrity", "python-syntax"}
+TEST_IDS = {"git-integrity", "python-syntax", "gov-source-review"}
 
 def run_title(job):
     validate(job)
@@ -192,6 +192,8 @@ class GithubActionsBridge:
         )
         if job["project"]=="P07":
             required += ("Verify same-ID P07 private repository before checkout",)
+        if job["project"]=="GOV01":
+            required += ("Verify exact GOV Owner PR and live main before checkout",)
         exact_steps_ok=all(step_status.get(name)=="success" for name in required)
         runner_id=one.get("runner_id")
         verified_pass=(run_terminal
