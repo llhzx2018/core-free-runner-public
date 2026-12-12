@@ -295,6 +295,8 @@ def retain():
     need(hashlib.sha256((root/"recipient.der").read_bytes()).digest()==
          hashlib.sha256(base64.b64decode(req["recipient_der"],validate=True)).digest(),
          "HANDOFF_RECIPIENT_DRIFT")
+    need(command(["openssl","x509","-in",str(root/"recipient.pem"),"-outform","DER"])==
+         (root/"recipient.der").read_bytes(),"HANDOFF_RECIPIENT_PEM_DRIFT")
     encrypt_originals(root,q["version"],receipt,proof)
 
 
