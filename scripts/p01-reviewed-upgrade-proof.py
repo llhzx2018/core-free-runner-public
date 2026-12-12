@@ -146,14 +146,37 @@ def run_build(q, candidate, out, inspect=False):
     print("P01_REVIEWED_UPDATER_INPUTS=PASS;MACHINE_ACCEPTANCE=NOT_RUN",flush=True)
 
 
-def prove():
+def inspect():
     root=stage()
-    req=shared.load((root/"request.json").read_bytes())
     q=build.reviewed_inputs(root/"review.json")
     need(local_git(CANDIDATE,"rev-parse","HEAD")==q["target_sha"] and
          local_git(CANDIDATE,"rev-parse","HEAD^{tree}")==q["target_tree"],"EXACT_CANDIDATE")
     run_build(q,CANDIDATE,root/"never-created",inspect=True)
     need(not (root/"never-created").exists(),"INSPECT_WRITES")
+    shared.write_private(root/"inspected.json",json.dumps(q).encode())
+    print("P01_EXACT_REVIEWED_RUNTIME_DELTA=PASS")
+
+
+def inspected():
+    root=stage()
+    q=build.reviewed_inputs(root/"review.json")
+    need(shared.load((root/"inspected.json").read_bytes())==q and
+         local_git(CANDIDATE,"rev-parse","HEAD")==q["target_sha"] and
+         local_git(CANDIDATE,"rev-parse","HEAD^{tree}")==q["target_tree"] and
+         not local_git(CANDIDATE,"status","--porcelain"),"REVIEWED_SOURCE_ADMISSION")
+    # No credential-bearing product execution before exact tracked runtime
+    # verification, including the complete reviewed updater blob delta.
+    current=build.collect(CANDIDATE/"src")
+    tracked=build.git_files(CANDIDATE,q["target_sha"])
+    need(set(current)==set(tracked) and all(build.git_blob(v)==tracked[k] for k,v in current.items()),
+         "REVIEWED_RUNTIME_DRIFT")
+    return q
+
+
+def prove():
+    root=stage()
+    req=shared.load((root/"request.json").read_bytes())
+    q=inspected()
     if q["version"]==q["source_version"]:
         print("P01_BUILD_DEFERRED=VERSION_NOT_ADVANCED")
         return
@@ -188,10 +211,8 @@ def prove():
 def remote():
     root=stage()
     req=shared.load((root/"request.json").read_bytes())
-    q=build.reviewed_inputs(root/"review.json")
-    need(local_git(CANDIDATE,"rev-parse","HEAD")==q["target_sha"] and
-         local_git(CANDIDATE,"rev-parse","HEAD^{tree}")==q["target_tree"] and
-         not local_git(CANDIDATE,"status","--porcelain"),"REMOTE_EXACT_SOURCE")
+    q=inspected()
+    need(req["remote"] in ("legacy","permanent"),"REMOTE_MODE")
     env=clean_env()
     ch=shared.get(shared.ReadOnly(),"llhzx2018/system-updates")
     need(ch.get("id")==1334867234 and ch.get("private") is True and ch.get("default_branch")=="main","SYS02_READ_SCOPE")
@@ -236,7 +257,7 @@ exit(1);
 if __name__=="__main__":
     os.umask(0o077)
     try:
-        {"admit":admit,"read-inputs":read_inputs,"prove":prove,"remote":remote}[sys.argv[1]]()
+        {"admit":admit,"read-inputs":read_inputs,"inspect":inspect,"prove":prove,"remote":remote}[sys.argv[1]]()
     except (Exception,SystemExit) as exc:
         code=str(exc)
         print("P01_REVIEWED_STOP="+(code if re.fullmatch(r"[A-Z0-9_]{1,100}",code) else "CONTROL_FAILURE"))
