@@ -156,6 +156,7 @@ if [ "$MODE" = 'reviewed-updater-self-upgrade' ]; then
     local cookie="$WORK/auth-$port.cookie" response="$WORK/auth-$port.json"
     php -S "127.0.0.1:$port" -t "$root" >"$WORK/auth-$port.log" 2>&1 &
     local pid=$!
+    printf "%s\n" "$pid" >"/tmp/server-$port.pid"
     trap 'kill "$pid" >/dev/null 2>&1 || true' RETURN
     for _ in $(seq 1 50); do
       curl -fsS "http://127.0.0.1:$port/api.php?action=health" >/dev/null 2>&1 && break

@@ -148,11 +148,6 @@ def read_inputs():
           (pr.get("merged") is True and pr.get("merge_commit_sha")==q["target_sha"])),
          "OWNING_EXACT_PR")
     shared.commit_tree(api,repo,q["target_sha"],q["target_tree"])
-    # The read-only capability actually has to access both registered
-    # repositories. Never use the Publisher write token to obtain inputs.
-    ch=shared.get(api,"llhzx2018/system-updates")
-    need(ch.get("id")==1334867234 and ch.get("private") is True and ch.get("default_branch")=="main","SYS02_READ_SCOPE")
-    print("P01_SYS02_REGISTERED_READ_SCOPE=PASS")
     build.download_reviewed_predecessor(q,root/"originals")
 
 
@@ -248,6 +243,9 @@ def remote():
          local_git(CANDIDATE,"rev-parse","HEAD^{tree}")==q["target_tree"] and
          not local_git(CANDIDATE,"status","--porcelain"),"REMOTE_EXACT_SOURCE")
     env=clean_env()
+    ch=shared.get(shared.ReadOnly(),"llhzx2018/system-updates")
+    need(ch.get("id")==1334867234 and ch.get("private") is True and ch.get("default_branch")=="main","SYS02_READ_SCOPE")
+    print("P01_SYS02_REGISTERED_READ_SCOPE=PASS")
     env["VF_PRIVATE_READ_TOKEN"]=os.environ["GH_TOKEN"]
     env["VF_TEST_STAGE"]=str(root)
     env["VF_TEST_MODE"]=req["remote"]
