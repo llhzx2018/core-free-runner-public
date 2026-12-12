@@ -62,3 +62,38 @@ After independently verified exact-main Environment admission, paired GOV/WEB01 
 ## Reusable governance source verification
 
 The existing shared public-safe test entry also admits GOV01/gov-doc only for the fixed `gov-source-review` test ID. It binds the real Owner PR, reviewed live main, exact source/tree and existing read-only credential before temporary checkout. The native GOV source commands are reused with an argv allowlist, never a shell or user-provided command; raw private output is suppressed, no private artifact is uploaded, and the checkout and private PR metadata are cleaned. No new Workflow, Runner, Token or per-version control. This capability requires normal exact-source security/functional review and actual execution proof before adoption; it does not authorize a GOV merge, release, provider write or bypass a rejected operation.
+
+## Shared retained-original Private software Publisher
+
+The reviewed protected main admits one reusable exact Owner GO comment on
+the merged common Publisher control PR. Ordinary versions change only the
+approved request data: project, version, exact main Source/Tree, live GOV and
+owning Current, immutable Private Hold/Tree, complete approved asset paths,
+Git blobs/bytes/SHA256 and applicable actual evidence Run/Job references.
+The profile allowlist is a permission/asset boundary, not a second project
+registry; identity is independently checked against GOV's current registry.
+Existing owning acceptance, independent exact Formal Release GO and applicable
+historical exceptions remain authoritative. Only admitted private software
+and versioned engineering-asset profiles are eligible; sealed/retired
+projects, public CLI distribution and Pages are not implicitly admitted.
+New ordinary versions need no new workflow, token, control branch or
+Publisher script. Different legitimate asset shapes require normal reviewed
+profile maintenance, not an automatic change to an existing product contract.
+
+The native main entry verifies the real fresh unedited Owner comment,
+protected main and successful main security job, exact scope, actual
+successful nonempty proof jobs, original bytes and complete asset inventory.
+The existing independent product acceptance determines proof applicability;
+the common transport verifies evidence identity, not product behavior.
+Only issuance receives the existing release-write credential, apart from an
+optional authenticated strictly GET-only scope probe. No product code runs;
+only approved original files are staged ephemerally, never in public Git or
+Artifact. Create a new draft, exact tag and approved assets, publish once,
+then independently re-download all official bytes with the existing read
+credential. Existing tag/release/draft, unknown output, scope or permission
+denial, source drift or byte mismatch stop without retry, replacement or
+automatic rollback. Partial draft/tag is an explicit recovery case, not
+permission to replay. No channel, Production, migration, build or automatic
+product release. Normal exact candidate review and actual representative
+read-only proof are required before adoption. Historical workflows and assets
+are retained.
