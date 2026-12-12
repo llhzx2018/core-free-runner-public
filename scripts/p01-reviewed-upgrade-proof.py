@@ -51,31 +51,6 @@ def local_git(root, *args):
     return command(["git", "-C", str(root), *args]).decode().strip()
 
 
-def candidate_witness():
-    # Temporary adoption-only fixture. Never treats this same-version source
-    # as a releasable product or a future permanent channel.
-    return dict(candidate_pr=1984, remote="legacy", review={
-        "schema": "p01-reviewed-updater-self-upgrade/v1",
-        "source_version": "2.47.518", "version": "2.47.518",
-        "source": "47fb49d6a5ee56126d1b371eb282c1c1274edc41",
-        "source_tree": "a680d54940c79c43cda6bd374f89cfe0de0b2b94",
-        "target_sha": "bf425ab57115fd4583565c56e26f19ed7b58ea56",
-        "target_tree": "fcec5c47a615a4ea0e20261e20dc1d5950e6f6c4",
-        "release_id": 471118150,
-        "full": {"id":840603818,"bytes":1877913,"sha256":"31465c42b06899304229a33438d644b6386874d9c6d28034148a0899b3dcd0b6"},
-        "update":{"id":840603822,"bytes":4067215,"sha256":"e704f767b855a0d5fd21516cc36329aa9b5eff4870c45f71b82930a43c4bbe14"},
-        "changes":{
-            "app/CoreUpdates/GitHubClient.php":"13c8f43f545561c9f7943d03da89d6e86caa200b",
-            "app/CoreUpdates/PermanentGitHubClient.php":"b7f4450dfd00eeb519b9691fd77a400e5fa3524d",
-            "app/CoreUpdates/PermanentGitHubTransport.php":"cb5664e51e8a6cdadcf9803572b98b086556de2f",
-            "app/CoreUpdates/RepositoryIdentity.php":"07a30f845a70a53c1b1e9b19827f925392b6c542",
-            "app/CoreUpdates/UpdateAdapter.php":"94b97a018d4266bf568e3963c8cc412b1d37d1ac",
-            "app/CoreUpdates/UpdateCore.php":"0225bc8ca6b0869c49f859641e3265eb1d553cd7",
-            "app/PermanentUpdateMethods.php":"f1e63f05b9d035140d725b70d5d570ea93bab7c0",
-            "app/UpdateManager.php":"5dbf57502af0ee4fc49c46e186921aea25b32090"
-        }})
-
-
 def admit():
     e=shared.load(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
     need(e.get("repository",{}).get("id")==shared.RID and
@@ -84,54 +59,44 @@ def admit():
          os.environ.get("GITHUB_ACTOR_ID")==str(shared.OID) and
          os.environ.get("GITHUB_TRIGGERING_ACTOR")==shared.OWNER and
          os.environ.get("GITHUB_RUN_ATTEMPT")=="1", "OWNER_RUNTIME")
-    kind=os.environ["GITHUB_EVENT_NAME"]
-    if kind=="pull_request":
-        pr=e["pull_request"]
-        need(shared.owner(pr.get("user",{})) and pr["head"]["repo"]["id"]==shared.RID and
-             pr["head"]["ref"]=="fix/p01-reviewed-updater-builder" and
-             pr["base"]["ref"]=="main" and local_git(ROOT,"rev-parse","HEAD")==pr["head"]["sha"],
-             "ADOPTION_FIXTURE")
-        request=candidate_witness()
-        fixture=True
-    else:
-        need(kind=="issue_comment" and e.get("action")=="created" and
-             e["issue"]["number"]==ISSUE and not e["issue"].get("pull_request") and
-             os.environ.get("GITHUB_REF")=="refs/heads/main" and
-             os.environ.get("GITHUB_WORKFLOW_REF")==CONTROL+"/.github/workflows/p01-maintenance-release.yml@refs/heads/main",
-             "TRUSTED_MAIN_EVENT")
-        c=e["comment"]
-        shared.fresh(c)
-        need(c["body"].startswith(PREFIX) and len(c["body"])<=20000,"REQUEST")
-        request=shared.load(c["body"][len(PREFIX):])
-        need(isinstance(request,dict) and set(request)=={"control","candidate_pr","remote","review"} and
-             request["control"]==os.environ.get("GITHUB_SHA")==os.environ.get("GITHUB_WORKFLOW_SHA"),
-             "EXACT_CONTROL_REQUEST")
-        api=shared.ReadOnly()
-        pages.require_branch(shared.get(api,CONTROL,"/branches/main"),request["control"])
-        need(local_git(ROOT,"rev-parse","HEAD")==request["control"],"CONTROL_CHECKOUT")
-        live=shared.get(api,CONTROL,"/issues/comments/"+str(c["id"]))
-        shared.fresh(live)
-        need(all(live.get(k)==c.get(k) for k in ("id","body","created_at","updated_at","issue_url")) and
-             live.get("issue_url")=="https://api.github.com/repos/"+CONTROL+"/issues/"+str(ISSUE),
-             "LIVE_OWNER_REQUEST")
-        runs=shared.get(api,CONTROL,"/actions/workflows/pages-security-gate.yml/runs?head_sha="+request["control"]+"&event=push&per_page=100")
-        valid=[r for r in runs.get("workflow_runs",[]) if r.get("head_sha")==request["control"] and
-               r.get("head_branch")=="main" and r.get("event")=="push" and r.get("conclusion")=="success" and r.get("run_attempt")==1]
-        need(len(valid)==1,"MAIN_SECURITY_REQUIRED")
-        jobs=shared.get(api,CONTROL,"/actions/runs/"+str(valid[0]["id"])+"/jobs?per_page=100")
-        need(any(j.get("name")==pages.SECURITY_CHECK and j.get("conclusion")=="success" and j.get("steps")
-                 for j in jobs.get("jobs",[])), "MAIN_SECURITY_JOB")
-        fixture=False
+    need(os.environ.get("GITHUB_EVENT_NAME")=="issue_comment" and
+         e.get("action")=="created" and e["issue"]["number"]==ISSUE and
+         not e["issue"].get("pull_request") and
+         os.environ.get("GITHUB_REF")=="refs/heads/main" and
+         os.environ.get("GITHUB_WORKFLOW_REF")==CONTROL+"/.github/workflows/p01-maintenance-release.yml@refs/heads/main",
+         "TRUSTED_MAIN_EVENT")
+    c=e["comment"]
+    shared.fresh(c)
+    need(c["body"].startswith(PREFIX) and len(c["body"])<=20000,"REQUEST")
+    request=shared.load(c["body"][len(PREFIX):])
+    need(isinstance(request,dict) and set(request)=={"control","gov","owning","candidate_pr","remote","review"} and
+         request["control"]==os.environ.get("GITHUB_SHA")==os.environ.get("GITHUB_WORKFLOW_SHA") and
+         all(isinstance(request[k],str) and re.fullmatch(HEX,request[k]) for k in ("control","gov","owning")),
+         "EXACT_CONTROL_REQUEST")
+    api=shared.ReadOnly()
+    pages.require_branch(shared.get(api,CONTROL,"/branches/main"),request["control"])
+    need(local_git(ROOT,"rev-parse","HEAD")==request["control"],"CONTROL_CHECKOUT")
+    live=shared.get(api,CONTROL,"/issues/comments/"+str(c["id"]))
+    shared.fresh(live)
+    need(all(live.get(k)==c.get(k) for k in ("id","body","created_at","updated_at","issue_url")) and
+         live.get("issue_url")=="https://api.github.com/repos/"+CONTROL+"/issues/"+str(ISSUE),
+         "LIVE_OWNER_REQUEST")
+    runs=shared.get(api,CONTROL,"/actions/workflows/pages-security-gate.yml/runs?head_sha="+request["control"]+"&event=push&per_page=100")
+    valid=[r for r in runs.get("workflow_runs",[]) if r.get("head_sha")==request["control"] and
+           r.get("head_branch")=="main" and r.get("event")=="push" and r.get("conclusion")=="success" and r.get("run_attempt")==1]
+    need(len(valid)==1,"MAIN_SECURITY_REQUIRED")
+    jobs=shared.get(api,CONTROL,"/actions/runs/"+str(valid[0]["id"])+"/jobs?per_page=100")
+    need(any(j.get("name")==pages.SECURITY_CHECK and j.get("conclusion")=="success" and j.get("steps")
+             for j in jobs.get("jobs",[])), "MAIN_SECURITY_JOB")
     need(type(request.get("candidate_pr")) is int and request["candidate_pr"]>0 and
-         request.get("remote") in ("legacy","permanent"),"REQUEST_SCOPE")
+         request.get("remote") in ("none","legacy","permanent"),"REQUEST_SCOPE")
     root=stage()
     root.mkdir(mode=0o700,exist_ok=False)
     shared.write_private(root/"review.json",json.dumps(request["review"]).encode())
     q=build.reviewed_inputs(root/"review.json")
-    request["fixture"]=fixture
     shared.write_private(root/"request.json",json.dumps(request).encode())
     with open(os.environ["GITHUB_OUTPUT"],"a") as f:
-        f.write("source="+q["target_sha"]+"\n")
+        f.write("source="+q["target_sha"]+"\nremote="+request["remote"]+"\n")
     print("P01_REVIEWED_REQUEST=PASS")
 
 
@@ -140,6 +105,7 @@ def read_inputs():
     req=shared.load((root/"request.json").read_bytes())
     q=build.reviewed_inputs(root/"review.json")
     api=shared.ReadOnly()
+    shared.registry_scope(shared.gov_registry(api,req["gov"]),"APP01")
     repo=shared.scope(api,"APP01")
     pr=shared.get(api,repo,"/pulls/"+str(req["candidate_pr"]))
     need(pr["base"]["repo"]["id"]==1332761748 and pr["head"]["repo"]["id"]==1332761748 and
@@ -148,6 +114,8 @@ def read_inputs():
           (pr.get("merged") is True and pr.get("merge_commit_sha")==q["target_sha"])),
          "OWNING_EXACT_PR")
     shared.commit_tree(api,repo,q["target_sha"],q["target_tree"])
+    need(shared.text_at(api,repo,q["target_tree"],"docs/authority/CURRENT.md")[1]==req["owning"],"OWNING_CURRENT")
+    print("P01_LIVE_GOV_AND_OWNING=PASS")
     build.download_reviewed_predecessor(q,root/"originals")
 
 
@@ -187,31 +155,9 @@ def prove():
     run_build(q,CANDIDATE,root/"never-created",inspect=True)
     need(not (root/"never-created").exists(),"INSPECT_WRITES")
     if q["version"]==q["source_version"]:
-        if not req["fixture"]:
-            print("P01_BUILD_DEFERRED=VERSION_NOT_ADVANCED")
-            return
-        # Disposable local fixture only: never push, preserve the exact
-        # reviewed eight updater blobs, change solely version identity.
-        fixture=root/"fixture"
-        command(["git","-C",str(CANDIDATE),"worktree","add","--detach",str(fixture),q["target_sha"]])
-        version="9999.0.1"
-        (fixture/"VERSION").write_text(version+"\n")
-        (fixture/"src/VERSION.txt").write_text(version+"\n")
-        boot=fixture/"src/app/bootstrap.php"
-        original=boot.read_bytes()
-        old=("define('VF_VERSION', '"+q["source_version"]+"');").encode()
-        new=("define('VF_VERSION', '"+version+"');").encode()
-        need(original.count(old)==1,"FIXTURE_VERSION_ANCHOR")
-        boot.write_bytes(original.replace(old,new,1))
-        command(["git","-C",str(fixture),"add","VERSION","src/VERSION.txt","src/app/bootstrap.php"])
-        command(["git","-C",str(fixture),"-c","user.name=VF isolated fixture","-c",
-                 "user.email=fixture@example.invalid","-c","commit.gpgsign=false","commit","-m","TEST ONLY version identity"])
-        q=dict(q,version=version,target_sha=local_git(fixture,"rev-parse","HEAD"),
-               target_tree=local_git(fixture,"rev-parse","HEAD^{tree}"))
-        target=fixture
-        print("P01_DISPOSABLE_VERSION_FIXTURE=YES;PRODUCT_RELEASE_ELIGIBLE=NO",flush=True)
-    else:
-        target=CANDIDATE
+        print("P01_BUILD_DEFERRED=VERSION_NOT_ADVANCED")
+        return
+    target=CANDIDATE
     out=root/"built"
     run_build(q,target,out)
     env=clean_env()
@@ -232,7 +178,11 @@ def prove():
     need(result.returncode==0 and required<=markers,"P01_REAL_ATOMIC_GATE")
     need(local_git(CANDIDATE,"rev-parse","HEAD")==req["review"]["target_sha"] and
          not local_git(CANDIDATE,"status","--porcelain"),"PRODUCT_SOURCE_CHANGED")
-    print("P01_SELF_UPGRADE_TRANSACTION_PROOF=PASS;FIXTURE="+("YES" if req["fixture"] else "NO"))
+    receipt=shared.load((out/"P01_MAINTENANCE_ARTIFACT_RECEIPT.json").read_bytes())
+    print("P01_SELF_UPGRADE_TRANSACTION_PROOF=PASS;FIXTURE=NO")
+    for name in ("full","update"):
+        print("P01_TEST_ARTIFACT=PASS;KIND="+name.upper()+";BYTES="+str(receipt[name+"_bytes"])+";SHA256="+receipt[name+"_sha256"])
+    print("P01_TEST_ARTIFACTS_EPHEMERAL=YES;FORMAL_RELEASE_ELIGIBLE=NO")
 
 
 def remote():
