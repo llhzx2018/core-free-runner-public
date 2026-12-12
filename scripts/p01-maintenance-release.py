@@ -7,6 +7,10 @@ import base64
 import hashlib
 import json
 import re
+import io
+import stat
+import subprocess
+import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -136,6 +140,251 @@ def subset(files: dict[str, bytes], prefix: str) -> dict[str, str]:
     return {k: sha(v) for k, v in files.items() if k.startswith(prefix)}
 
 
+# Self-upgrade is an explicitly reviewed, narrow source class, not a version
+# exception. Keep the historical major/migration/auth/recovery engine outside it.
+SELF_UPGRADE_PATHS = frozenset({
+    "app/UpdateManager.php", "app/PermanentUpdateMethods.php",
+    "app/CoreUpdates/GitHubClient.php", "app/CoreUpdates/UpdateCore.php",
+    "app/CoreUpdates/PermanentGitHubClient.php",
+    "app/CoreUpdates/PermanentGitHubTransport.php",
+    "app/CoreUpdates/RepositoryIdentity.php", "app/CoreUpdates/UpdateAdapter.php",
+})
+VERSION_PATHS = frozenset({"VERSION.txt", "app/bootstrap.php"})
+SHA1 = re.compile(r"[0-9a-f]{40}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+MAX_ARCHIVE = 100 * 1024 * 1024
+MAX_EXPANDED = 256 * 1024 * 1024
+
+
+def git_blob(raw: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+
+
+def exact_json(raw):
+    def pairs(items):
+        result = {}
+        for k, v in items:
+            if k in result:
+                die("duplicate review key")
+            result[k] = v
+        return result
+    return json.loads(raw, object_pairs_hook=pairs)
+
+
+def reviewed_inputs(path: Path) -> dict:
+    q = exact_json(path.read_bytes())
+    if not isinstance(q, dict) or set(q) != {
+        "schema", "source_version", "version", "source", "source_tree",
+        "target_sha", "target_tree", "release_id", "full", "update", "changes",
+    } or q["schema"] != "p01-reviewed-updater-self-upgrade/v1":
+        die("invalid reviewed self-upgrade input fields")
+    if not all(isinstance(q[k], str) and SEMVER.fullmatch(q[k]) for k in ("source_version", "version")):
+        die("invalid reviewed version")
+    if not all(isinstance(q[k], str) and SHA1.fullmatch(q[k]) for k in (
+            "source", "source_tree", "target_sha", "target_tree")) or q["source"] == q["target_sha"]:
+        die("invalid reviewed source identity")
+    if type(q["release_id"]) is not int or q["release_id"] <= 0:
+        die("invalid predecessor release id")
+    for key in ("full", "update"):
+        a = q[key]
+        if not isinstance(a, dict) or set(a) != {"id", "bytes", "sha256"} or (
+                type(a["id"]) is not int or a["id"] <= 0 or
+                type(a["bytes"]) is not int or not 0 < a["bytes"] <= MAX_ARCHIVE or
+                not isinstance(a["sha256"], str) or not SHA256.fullmatch(a["sha256"])):
+            die("invalid predecessor asset identity")
+    if q["full"]["id"] == q["update"]["id"]:
+        die("duplicate predecessor asset id")
+    changes = q["changes"]
+    if not isinstance(changes, dict) or not changes or not set(changes) <= SELF_UPGRADE_PATHS:
+        die("reviewed updater path outside safety boundary")
+    if not all(isinstance(v, str) and SHA1.fullmatch(v) for v in changes.values()):
+        die("invalid reviewed updater blob")
+    return q
+
+
+def checked_archive(path: Path, expected: dict) -> bytes:
+    if not path.is_file() or path.is_symlink() or path.stat().st_size != expected["bytes"]:
+        die("historical archive size/path mismatch")
+    raw = path.read_bytes()
+    if sha(raw) != expected["sha256"]:
+        die("historical archive SHA256 mismatch")
+    return raw
+
+
+def protected_path(rel: str) -> bool:
+    parts = PurePosixPath(rel.lower()).parts
+    return (any(p in {"private", "private_data", "backups", "backup", "sessions",
+                      "tokens", "staging", ".git"} or p.startswith(".vfnav-data-") for p in parts)
+            or parts[-1] == ".runtime.php" or rel.lower().endswith(
+                (".sqlite", ".sqlite3", ".db", ".log", ".env")))
+
+
+def archive_files(raw: bytes) -> dict[str, bytes]:
+    result = {}
+    total = 0
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        infos = z.infolist()
+        if not infos or len(infos) > 20000:
+            die("historical archive inventory limit")
+        for info in infos:
+            name = safe_rel(info.filename)
+            mode = stat.S_IFMT(info.external_attr >> 16)
+            if (name in result or info.is_dir() or mode not in (0, stat.S_IFREG)
+                    or info.flag_bits & 1 or protected_path(name)
+                    or not 0 <= info.file_size <= MAX_EXPANDED):
+                die("unsafe historical archive member")
+            total += info.file_size
+            if total > MAX_EXPANDED:
+                die("historical archive expanded limit")
+            result[name] = z.read(info)
+            if len(result[name]) != info.file_size:
+                die("historical archive member size mismatch")
+    return result
+
+
+def load_predecessor(q: dict, full: Path, update: Path):
+    files = archive_files(checked_archive(full, q["full"]))
+    atomic = archive_files(checked_archive(update, q["update"]))
+    name = "repair-v" + q["source_version"] + ".php"
+    if set(atomic) != {name}:
+        die("historical UPDATE inventory mismatch")
+    return files, atomic[name].decode("utf-8")
+
+
+def git(root: Path, *args: str) -> bytes:
+    env = {k: v for k, v in __import__("os").environ.items()
+           if k in ("PATH", "HOME", "LANG", "TMPDIR")}
+    p = subprocess.run(["git", "-C", str(root), *args], env=env,
+                       capture_output=True, timeout=60)
+    if p.returncode:
+        die("reviewed git identity unavailable")
+    return p.stdout
+
+
+def git_files(root: Path, commit: str) -> dict[str, str]:
+    entries = {}
+    for row in git(root, "ls-tree", "-r", "-z", commit, "--", "src").split(b"\0"):
+        if not row:
+            continue
+        meta, path = row.split(b"\t", 1)
+        mode, kind, blob = meta.decode("ascii").split()
+        rel = path.decode("utf-8").removeprefix("src/")
+        safe_rel(rel)
+        if mode not in ("100644", "100755") or kind != "blob" or protected_path(rel):
+            die("reviewed source contains unsafe tracked runtime path")
+        entries[rel] = blob
+    if not entries:
+        die("empty reviewed runtime tree")
+    return entries
+
+
+def reviewed_source(args, q: dict, candidate: Path, candidate_all: dict[str, bytes]):
+    if any(getattr(args, k) != q[k] for k in (
+            "version", "source_version", "target_sha", "target_tree")):
+        die("reviewed request/CLI identity mismatch")
+    source_v = tuple(map(int, q["source_version"].split(".")))
+    target_v = tuple(map(int, q["version"].split(".")))
+    if target_v < source_v or (target_v == source_v and not args.inspect_only):
+        die("self-upgrade requires a distinct newer version")
+    root = candidate.parent
+    if candidate.name != "src" or git(root, "rev-parse", "--show-toplevel").decode().strip() != str(root):
+        die("reviewed candidate must be exact repository src")
+    for ref, tree in ((q["source"], q["source_tree"]), (q["target_sha"], q["target_tree"])):
+        if git(root, "rev-parse", ref + "^{tree}").decode().strip() != tree:
+            die("reviewed Git tree mismatch")
+    if (git(root, "rev-parse", "HEAD").decode().strip() != q["target_sha"]
+            or git(root, "status", "--porcelain", "--untracked-files=all")
+            or git(root, "merge-base", q["source"], q["target_sha"]).decode().strip() != q["source"]):
+        die("reviewed candidate HEAD/ancestry/cleanliness mismatch")
+    if (git(root, "show", q["source"] + ":VERSION").strip() != q["source_version"].encode()
+            or (root / "VERSION").read_bytes().strip() != q["version"].encode()):
+        die("reviewed root VERSION mismatch")
+    before, after = git_files(root, q["source"]), git_files(root, q["target_sha"])
+    if set(candidate_all) != set(after) or any(git_blob(raw) != after[path]
+                                               for path, raw in candidate_all.items()):
+        die("reviewed candidate files differ from tracked runtime tree")
+    changes = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+    expected = set(q["changes"]) | (set(VERSION_PATHS) if target_v > source_v else set())
+    if changes != expected or any(after.get(k) != v for k, v in q["changes"].items()):
+        die("reviewed Git runtime delta mismatch")
+    if target_v > source_v:
+        old = git(root, "show", q["source"] + ":src/app/bootstrap.php")
+        line = ("define('VF_VERSION', '" + q["source_version"] + "');").encode()
+        new = ("define('VF_VERSION', '" + q["version"] + "');").encode()
+        if old.count(line) != 1 or old.replace(line, new, 1) != candidate_all["app/bootstrap.php"]:
+            die("bootstrap contains more than reviewed version change")
+        if candidate_all["VERSION.txt"].strip() != q["version"].encode():
+            die("reviewed runtime VERSION mismatch")
+    return before, after
+
+
+def validate_runtime_delta(q, source_files, target_files, before, after):
+    # The predecessor repair's actual target manifest is the installed-file
+    # authority. Generated release-manifest.json is rebuilt below, never used
+    # to hide another runtime change.
+    delta = {k for k in set(source_files) | set(target_files)
+             if source_files.get(k) != target_files.get(k)} - {"release-manifest.json"}
+    expected = set(q["changes"])
+    if q["version"] != q["source_version"]:
+        expected |= set(VERSION_PATHS)
+    if delta != expected:
+        die("reviewed installed runtime delta mismatch")
+    for k in expected:
+        old = source_files.get(k)
+        new = target_files.get(k)
+        if ((old is None) != (k not in before)
+                or (old is not None and git_blob(old) != before[k])
+                or new is None or git_blob(new) != after[k]):
+            die("reviewed installed runtime blob mismatch")
+    if any(protected_path(k) for k in set(source_files) | set(target_files)):
+        die("protected runtime path in reviewed self-upgrade")
+
+
+def ordinary_updater_changes(source_files, target_files):
+    return sorted(k for k in set(source_files) | set(target_files)
+                  if (k in UPDATER_PATHS or k in SELF_UPGRADE_PATHS
+                      or k.startswith("app/CoreUpdates/")
+                      or re.fullmatch(r"app/(?:Update|PermanentUpdate|AtomicRuntime)[A-Za-z0-9_]*\.php", k))
+                  and source_files.get(k) != target_files.get(k))
+
+
+def download_reviewed_predecessor(q, out: Path):
+    # Existing registered Private Read only. The shared Publisher's proven
+    # read-only GitHub transport has no write method available to this phase.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts import shared_private_publisher as p
+    api = p.ReadOnly()
+    repo = p.scope(api, "APP01")
+    tag = "v" + q["source_version"]
+    p.tag_identity(api, repo, tag, q["source"])
+    p.commit_tree(api, repo, q["source"], q["source_tree"])
+    rel = p.get(api, repo, "/releases/tags/" + tag)
+    if (rel.get("id") != q["release_id"] or rel.get("tag_name") != tag
+            or rel.get("draft") is not False or rel.get("prerelease") is not False):
+        die("historical release identity mismatch")
+    names = {"full": "VF-Start-V" + q["source_version"] + "-FULL.zip",
+             "update": "VF_Start_V" + q["source_version"] + "_UPDATE.zip"}
+    if len(rel.get("assets", [])) != 2 or {a.get("name") for a in rel["assets"]} != set(names.values()):
+        die("historical release asset inventory mismatch")
+    out.mkdir(mode=0o700, exist_ok=False)
+    for key, name in names.items():
+        a = next(a for a in rel["assets"] if a["name"] == name)
+        spec = q[key]
+        aid = p.asset_receipt(a, name, spec, spec["id"])
+        raw = p.remote_bytes(api, repo, aid, spec)
+        p.write_private(out / name, raw)
+    load_predecessor(q, out / names["full"], out / names["update"])
+    print("P01_REVIEWED_PREDECESSOR_REMOTE_BYTES=PASS;ASSETS=2;WRITES=0")
+
+
+def read_inputs_main():
+    ap = argparse.ArgumentParser(description="Read exact already-issued P01 predecessor assets; never publish.")
+    ap.add_argument("--review", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args(sys.argv[2:])
+    download_reviewed_predecessor(reviewed_inputs(Path(args.review)), Path(args.out).resolve())
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build one P01 no-schema maintenance release from the prior formal release bytes.")
     ap.add_argument("--candidate", required=True)
@@ -146,7 +395,11 @@ def main() -> None:
     ap.add_argument("--source-version", required=True)
     ap.add_argument("--target-sha", required=True)
     ap.add_argument("--target-tree", required=True)
+    ap.add_argument("--updater-review", help="Exact reviewed self-upgrade input JSON; baseline arguments are original ZIPs")
+    ap.add_argument("--inspect-only", action="store_true", help="Verify exact reviewed inputs; never build artifacts")
     args = ap.parse_args()
+    if args.inspect_only and not args.updater_review:
+        die("inspect-only requires reviewed self-upgrade input")
 
     if not SEMVER.fullmatch(args.version) or not SEMVER.fullmatch(args.source_version):
         die("version must be x.y.z")
@@ -159,10 +412,16 @@ def main() -> None:
     baseline = Path(args.baseline_full).resolve()
     baseline_repair = Path(args.baseline_repair).resolve()
     out = Path(args.out).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-
+    q = reviewed_inputs(Path(args.updater_review)) if args.updater_review else None
     candidate_all = collect(candidate)
-    baseline_all = collect(baseline)
+    if q:
+        before, after = reviewed_source(args, q, candidate, candidate_all)
+        baseline_all, old = load_predecessor(q, baseline, baseline_repair)
+    else:
+        baseline_all = collect(baseline)
+        if not baseline_repair.is_file():
+            die("baseline repair script missing")
+        old = baseline_repair.read_text(encoding="utf-8")
 
     if candidate_all.get("VERSION.txt", b"").strip() != args.version.encode():
         die("candidate VERSION.txt mismatch")
@@ -170,10 +429,6 @@ def main() -> None:
         die("baseline FULL VERSION.txt mismatch")
     if "release-manifest.json" not in baseline_all:
         die("baseline FULL release-manifest.json missing")
-    if not baseline_repair.is_file():
-        die("baseline repair script missing")
-
-    old = baseline_repair.read_text(encoding="utf-8")
     old_target_version = parse_public(old, "TARGET_VERSION")
     old_schema = parse_public(old, "TARGET_SCHEMA")
     if old_target_version != args.source_version:
@@ -197,16 +452,20 @@ def main() -> None:
     # Maintenance path deliberately rejects Schema/Migration and updater-mechanism changes.
     if subset(source_files, "migrations/") != subset(target_files, "migrations/"):
         die("maintenance release cannot change migrations")
-    modified_updaters = [
-        rel for rel in UPDATER_PATHS if source_files.get(rel) != target_files.get(rel)
-    ]
-    if modified_updaters:
-        if (modified_updaters != ["app/CoreUpdates/GitHubClient.php"]
+    modified_updaters = ordinary_updater_changes(source_files, target_files)
+    rename_exception = False
+    if q:
+        validate_runtime_delta(q, source_files, target_files, before, after)
+        if set(modified_updaters) != set(q["changes"]):
+            die("reviewed updater mechanism delta mismatch")
+    elif modified_updaters:
+        legacy = [rel for rel in UPDATER_PATHS if source_files.get(rel) != target_files.get(rel)]
+        if (legacy != ["app/CoreUpdates/GitHubClient.php"]
+                or not set(modified_updaters) <= set(P01_V518_RENAME_TRANSITION["pinned_blobs"])
                 or not qualifies_v518_rename_only(args, target_files)):
             die("maintenance release cannot change updater mechanism: "
                 + ",".join(modified_updaters))
-        # Independently pinned exact two-file Git blobs and target tree; the
-        # rest of the native existing-client upgrade/rollback gate is unchanged.
+        rename_exception = True
         print("P01_V518_EXACT_RENAME_TRANSPORT_EXCEPTION=PASS")
 
     baseline_manifest = json.loads(baseline_all["release-manifest.json"].decode("utf-8"))
@@ -215,6 +474,18 @@ def main() -> None:
     baseline_schema = str(baseline_manifest.get("schema_version", ""))
     if baseline_schema and baseline_schema != old_schema:
         die("baseline release manifest schema mismatch")
+    if q:
+        if (baseline_manifest.get("source_commit") != q["source"]
+                or baseline_manifest.get("source_tree") != q["source_tree"]
+                or baseline_manifest.get("runtime_data_included") is not False
+                or baseline_schema != old_schema):
+            die("reviewed predecessor release manifest identity mismatch")
+        print("P01_REVIEWED_UPDATER_INPUTS=PASS;MACHINE_ACCEPTANCE=NOT_RUN")
+        if args.inspect_only:
+            return
+        if out.exists():
+            die("reviewed candidate output directory must be new")
+    out.mkdir(parents=True, exist_ok=not bool(q))
 
     runtime_identity = dict(target_files)
     runtime_identity.pop("release-manifest.json", None)
@@ -227,7 +498,7 @@ def main() -> None:
         "version": args.version,
         "source_version": args.source_version,
         "release_type": "formal-maintenance-release",
-        "stage": "FORMAL_RELEASE",
+        "stage": "FORMAL_ARTIFACT_CANDIDATE_GATE" if q else "FORMAL_RELEASE",
         "deployable": True,
         "source_commit": args.target_sha,
         "source_tree": args.target_tree,
@@ -242,11 +513,14 @@ def main() -> None:
             "schema_unchanged": True,
             "migrations_unchanged": True,
             "updater_mechanism_unchanged": not bool(modified_updaters),
-            "exact_approved_rename_transport_only": bool(modified_updaters),
+            "exact_approved_rename_transport_only": rename_exception,
+            "reviewed_updater_self_upgrade": bool(q),
             "atomic_interruption_recovery": True,
             "builder": "core-free-runner-public/scripts/p01-maintenance-release.py",
         },
     })
+    if q:
+        formal.update({"release_authorized": False, "machine_acceptance": "NOT_RUN"})
     release_manifest_bytes = (json.dumps(formal, ensure_ascii=False, indent=2) + "\n").encode()
     target_files["release-manifest.json"] = release_manifest_bytes
 
@@ -300,7 +574,7 @@ def main() -> None:
 
     receipt = {
         "project_id": "P01",
-        "mode": "maintenance",
+        "mode": "reviewed-updater-self-upgrade" if q else "maintenance",
         "version": args.version,
         "source_version": args.source_version,
         "target_sha": args.target_sha,
@@ -316,6 +590,12 @@ def main() -> None:
         "update_bytes": (out / update_name).stat().st_size,
         "update_sha256": sha((out / update_name).read_bytes()),
     }
+    if q:
+        receipt.update({"predecessor_release_id": q["release_id"],
+                        "predecessor_source": q["source"], "predecessor_tree": q["source_tree"],
+                        "predecessor_assets": {"full": q["full"], "update": q["update"]},
+                        "reviewed_updater_blobs": q["changes"],
+                        "machine_acceptance": "NOT_RUN", "release_authorized": False})
     (out / "P01_MAINTENANCE_ARTIFACT_RECEIPT.json").write_text(
         json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -324,4 +604,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "read-inputs":
+        read_inputs_main()
+    else:
+        main()

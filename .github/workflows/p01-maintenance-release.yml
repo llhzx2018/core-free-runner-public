@@ -7,17 +7,23 @@ on:
       - 'release-requests/**'
       - '.github/workflows/p01-maintenance-release.yml'
       - 'scripts/p01-maintenance-release.py'
+      - 'scripts/p01-maintenance-artifact-gate.sh'
+      - 'scripts/p01-reviewed-upgrade-proof.py'
+      - 'scripts/test_p01_maintenance_self_upgrade.py'
   workflow_dispatch:
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
 
 concurrency:
-  group: p01-maintenance-release
+  group: ${{ github.event_name == 'issue_comment' && format('p01-readonly-{0}', github.event.comment.id) || 'p01-maintenance-release' }}
   cancel-in-progress: false
 
 jobs:
   validate-control:
+    if: github.event_name != 'issue_comment'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -30,8 +36,10 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 -m py_compile scripts/p01-maintenance-release.py
+          python3 -m py_compile scripts/p01-maintenance-release.py scripts/p01-reviewed-upgrade-proof.py
           python3 scripts/p01-maintenance-release.py --help >/dev/null
+          python3 -B scripts/test_p01_maintenance_self_upgrade.py -v
+          bash -n scripts/p01-maintenance-artifact-gate.sh
           python3 - <<'PY'
           import hashlib, importlib.util
           from pathlib import Path
@@ -295,155 +303,7 @@ jobs:
 
       - name: Verify clean FULL and Atomic UPDATE
         shell: bash
-        run: |
-          set -Eeuo pipefail
-          FULL="$ART/VF-Start-V${VERSION}-FULL.zip"
-          UPDATE="$ART/VF_Start_V${VERSION}_UPDATE.zip"
-          WORK="/tmp/p01-maintenance-gate"
-          rm -rf "$WORK"
-          mkdir -p "$WORK/update"
-          unzip -q "$UPDATE" -d "$WORK/update"
-          REPAIR="$WORK/update/repair-v${VERSION}.php"
-
-          test -f "$REPAIR"
-          test "$(unzip -Z1 "$UPDATE")" = "repair-v${VERSION}.php"
-          unzip -t "$FULL" >/dev/null
-          unzip -t "$UPDATE" >/dev/null
-          php -l "$REPAIR" >/dev/null
-          php "$REPAIR" --self-test | tee /tmp/p01-atomic-selftest.json
-          grep -Fq '"ok":true' /tmp/p01-atomic-selftest.json
-
-          assert_no_private_payload() {
-            local zip="$1"
-            if unzip -Z1 "$zip" | grep -Ei '(^|/)(\.runtime\.php|.*\.sqlite3?$|.*\.db$|private/|backups?/|sessions?/|tokens?/|staging/)' >/tmp/p01-private-hits.txt; then
-              cat /tmp/p01-private-hits.txt
-              echo PRIVATE_PAYLOAD_LEAK
-              exit 90
-            fi
-          }
-          assert_no_private_payload "$FULL"
-          assert_no_private_payload "$UPDATE"
-
-          install_full() {
-            local zip="$1" root="$2" port="$3" title="$4"
-            local cookie="/tmp/cookie-$port.txt"
-            rm -rf "$root" "$cookie"
-            mkdir -p "$root"
-            unzip -q "$zip" -d "$root"
-            (
-              cd "$root"
-              php -S 127.0.0.1:"$port" -t . >"/tmp/server-$port.log" 2>&1 &
-              echo $! >"/tmp/server-$port.pid"
-            )
-            local pid
-            pid="$(cat "/tmp/server-$port.pid")"
-            trap 'kill "$pid" >/dev/null 2>&1 || true' RETURN
-            for _ in $(seq 1 50); do
-              if curl -fsS -c "$cookie" -b "$cookie" "http://127.0.0.1:$port/setup.php" -o "/tmp/setup-$port.html"; then break; fi
-              sleep 1
-            done
-            local csrf
-            csrf="$(python3 - "/tmp/setup-$port.html" <<'PY'
-          import re,sys
-          text=open(sys.argv[1],encoding="utf-8").read()
-          m=re.search(r'name="setup_csrf"\s+value="([^"]+)"',text)
-          assert m
-          print(m.group(1))
-          PY
-          )"
-            local pass="ReleaseGate!${port}"
-            curl -fsS -c "$cookie" -b "$cookie" -X POST "http://127.0.0.1:$port/setup.php"               --data-urlencode "setup_csrf=$csrf"               --data-urlencode "site_title=$title"               --data-urlencode "admin_password=$pass"               --data-urlencode "admin_password_confirm=$pass"               -o "/tmp/setup-post-$port.html"
-            (cd "$root" && php cli/verify.php) | tee "/tmp/verify-$port.txt"
-            grep -Fx 'VERIFY_PASS=YES' "/tmp/verify-$port.txt"
-            local revisit
-            revisit="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/setup.php")"
-            test "$revisit" = 302
-            local body status
-            body="$(php -r 'echo json_encode(["password"=>$argv[1]], JSON_UNESCAPED_SLASHES);' "$pass")"
-            status="$(curl -sS -c "$cookie" -b "$cookie" -o "/tmp/login-$port.json" -w '%{http_code}' -H 'Content-Type: application/json' --data "$body" "http://127.0.0.1:$port/api.php?action=login")"
-            test "$status" = 200
-            grep -Fq '"ok":true' "/tmp/login-$port.json"
-            kill "$pid" >/dev/null 2>&1 || true
-            trap - RETURN
-          }
-
-          install_full "$FULL" "$WORK/target-full" 18511 "VF Start V$VERSION FULL Gate"
-          test "$(tr -d '\r\n ' < "$WORK/target-full/VERSION.txt")" = "$VERSION"
-          echo P01_CLEAN_FULL_INSTALL=PASS
-
-          install_full "$REL/VF-Start-V${SOURCE}-FULL.zip" "$WORK/upgrade" 18512 "VF Start V$SOURCE Upgrade Source"
-          cat >"$WORK/upgrade/sentinel.php" <<'PHP'
-          <?php
-          declare(strict_types=1);
-          require __DIR__.'/app/bootstrap.php';
-          $repo=new VfRepository(vf_db());
-          $cat=$repo->createCategory(['name'=>'Release Sentinel','description'=>'','icon'=>'','is_private'=>1,'sort_order'=>0]);
-          $link=$repo->saveLink(null,['surface'=>'start','category_id'=>$cat,'title'=>'Release Sentinel Link','url'=>'https://example.com/release-sentinel','description'=>'must survive atomic','tags'=>['release-sentinel'],'is_private'=>1,'is_pending'=>0]);
-          file_put_contents('/tmp/p01-sentinel-id.txt',(string)$link['id']);
-          PHP
-          php "$WORK/upgrade/sentinel.php"
-          rm "$WORK/upgrade/sentinel.php"
-          cp "$REPAIR" "$WORK/upgrade/repair-v${VERSION}.php"
-          php "$WORK/upgrade/repair-v${VERSION}.php" --verify-source="$WORK/upgrade" | tee /tmp/p01-source-verify.json
-          grep -Fq '"ok":true' /tmp/p01-source-verify.json
-          php "$WORK/upgrade/repair-v${VERSION}.php" --run="$WORK/upgrade" | tee /tmp/p01-atomic-success.json
-          grep -Fq '"ok":true' /tmp/p01-atomic-success.json
-          test "$(tr -d '\r\n ' < "$WORK/upgrade/VERSION.txt")" = "$VERSION"
-          (cd "$WORK/upgrade" && php cli/verify.php) | grep -Fx 'VERIFY_PASS=YES'
-          php -r 'require $argv[1]."/app/bootstrap.php"; $id=(int)trim(file_get_contents("/tmp/p01-sentinel-id.txt")); $s=vf_db()->prepare("SELECT title,is_private FROM links WHERE id=?"); $s->execute([$id]); $r=$s->fetch(PDO::FETCH_ASSOC); if(!$r||$r["title"]!=="Release Sentinel Link"||(int)$r["is_private"]!==1) exit(1); echo "SENTINEL_PRESERVED\n";' "$WORK/upgrade"
-
-          cp "$REPAIR" "$WORK/upgrade/repair-v${VERSION}.php"
-          php "$WORK/upgrade/repair-v${VERSION}.php" --run="$WORK/upgrade" | tee /tmp/p01-atomic-repeat.json
-          grep -Fq '"already_current":true' /tmp/p01-atomic-repeat.json
-          echo P01_ATOMIC_UPGRADE_AND_IDEMPOTENCY=PASS
-
-          install_full "$REL/VF-Start-V${SOURCE}-FULL.zip" "$WORK/rollback" 18513 "VF Start V$SOURCE Rollback Source"
-          cat >"$WORK/rollback/sentinel.php" <<'PHP'
-          <?php
-          declare(strict_types=1);
-          require __DIR__.'/app/bootstrap.php';
-          $repo=new VfRepository(vf_db());
-          $cat=$repo->createCategory(['name'=>'Rollback Sentinel','description'=>'','icon'=>'','is_private'=>1,'sort_order'=>0]);
-          $link=$repo->saveLink(null,['surface'=>'start','category_id'=>$cat,'title'=>'Rollback Sentinel Link','url'=>'https://example.com/rollback-sentinel','description'=>'must survive rollback','tags'=>['rollback-sentinel'],'is_private'=>1,'is_pending'=>0]);
-          file_put_contents('/tmp/p01-rollback-id.txt',(string)$link['id']);
-          PHP
-          php "$WORK/rollback/sentinel.php"
-          rm "$WORK/rollback/sentinel.php"
-          cp "$REPAIR" "$WORK/rollback/repair-v${VERSION}.php"
-          set +e
-          VF_ATOMIC_TEST_FAIL_AFTER_APPLY=1 php "$WORK/rollback/repair-v${VERSION}.php" --run="$WORK/rollback" >/tmp/p01-rollback.out 2>/tmp/p01-rollback.err
-          rollback_rc=$?
-          set -e
-          test "$rollback_rc" -ne 0
-          test "$(tr -d '\r\n ' < "$WORK/rollback/VERSION.txt")" = "$SOURCE"
-          (cd "$WORK/rollback" && php cli/verify.php) | grep -Fx 'VERIFY_PASS=YES'
-          php -r 'require $argv[1]."/app/bootstrap.php"; $id=(int)trim(file_get_contents("/tmp/p01-rollback-id.txt")); $s=vf_db()->prepare("SELECT title FROM links WHERE id=?"); $s->execute([$id]); if($s->fetchColumn()!=="Rollback Sentinel Link") exit(1); echo "ROLLBACK_SENTINEL_PRESERVED\n";' "$WORK/rollback"
-          echo P01_ATOMIC_ROLLBACK=PASS
-
-          unzip -p "$FULL" VERSION.txt | tr -d '\r\n ' | grep -Fx "$VERSION"
-          if [ "$MODE" = "legacy-bridge" ]; then
-            unzip -p "$FULL" release-manifest.json | php -r '
-            $m=json_decode(stream_get_contents(STDIN),true);
-            if(!is_array($m)||($m["version"]??"")!=="2.47.516"
-              ||($m["source_version"]??"")!=="2.47.515"
-              ||($m["source_commit"]??"")!==$argv[1]
-              ||($m["stage"]??"")!=="OFFICIAL_ARTIFACT_CONTENT"
-              ||($m["release_type"]??"")!=="P01_PHP_MAJOR_BRIDGE"
-              ||($m["schema_change"]??true)!==false
-              ||($m["deployable"]??false)!==true
-              ||($m["runtime_data_included"]??true)!==false
-              ||($m["bridge"]["laravel_target_version"]??"")!=="2.47.517"
-              ||($m["bridge"]["cloudpanel_migration_executed"]??true)!==false
-              ||($m["bridge"]["production_authorized"]??true)!==false)
-                exit(1);
-            echo "P01_V516_RELEASE_MANIFEST=PASS\n";' "$TARGET_SHA"
-            unzip -p "$FULL" app/LegacyMajorOwnerApiActions.php | grep -Fq 'vf_require_recent_auth();'
-            unzip -p "$FULL" app/BrandUpload.php | grep -Fq 'vf_brand_upload'
-            echo P01_V516_FINAL_CLEAN_FULL_ATOMIC_RECOVERY_GATE=PASS
-          else
-          unzip -p "$FULL" release-manifest.json | php -r '$m=json_decode(stream_get_contents(STDIN),true); if(($m["version"]??"")!==$argv[1]||($m["source_version"]??"")!==$argv[2]||empty($m["maintenance_release"]["schema_unchanged"])) exit(1); echo "P01_RELEASE_MANIFEST=PASS\n";' "$VERSION" "$SOURCE"
-          echo P01_MAINTENANCE_ARTIFACT_GATE=PASS
-          fi
+        run: bash scripts/p01-maintenance-artifact-gate.sh
 
       - name: Publish exact Tag and GitHub Release
         shell: bash
@@ -549,3 +409,90 @@ jobs:
             /tmp/p01-release-notes.md /tmp/p01-tag.json \
             /tmp/p01-release.json /tmp/p01-lane-spec.json
           echo P01_RELEASE_EPHEMERAL_PRIVATE_WORKSPACE_CLEANED=PASS
+
+  reviewed-self-upgrade:
+    # Read-only candidate admission only; the historical release job remains
+    # a separate entry and is never selected by this request.
+    if: >-
+      github.repository_id == '1334918847' &&
+      github.actor_id == '211045687' &&
+      github.triggering_actor == 'llhzx2018' &&
+      github.run_attempt == 1 &&
+      github.event_name == 'issue_comment' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.issue.number == 5009 &&
+      github.event.comment.user.id == 211045687 &&
+      github.event.comment.author_association == 'OWNER' &&
+      startsWith(github.event.comment.body, 'VF-P01-SELF-UPGRADE-V1 ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Admit exact reviewed input
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof admit
+      - name: Read exact issued FULL and UPDATE via registered read-only capability
+        id: originals
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof read-inputs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: candidate
+        with:
+          repository: llhzx2018/app-start
+          ref: ${{ steps.admit.outputs.source }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: p01-reviewed-candidate
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: false
+          submodules: false
+      - name: Verify complete reviewed source and installed runtime delta without credentials
+        id: inspect
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof inspect
+      - name: Prepare existing PHP runtime for isolated acceptance
+        id: runtime
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq php-cli php-sqlite3 php-curl php-mbstring php-zip php-gd unzip jq >/dev/null
+          php -m | grep -Fx pdo_sqlite
+          php -m | grep -Fx curl
+      - name: Real historical FULL, exact reviewed updater build and transaction recovery
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof prove
+      - name: Exact owning client real remote verification, no fallback
+        if: always() && steps.inspect.outcome == 'success' && steps.runtime.outcome == 'success' && steps.admit.outputs.remote != 'none'
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof remote
+      - name: Erase transient private source, originals, fixtures and synthetic install
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          for port in 18511 18512 18513 18521 18522 18523; do
+            pidfile="/tmp/server-$port.pid"
+            if [ -f "$pidfile" ]; then
+              pid="$(cat "$pidfile")"
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/cmdline" ] &&
+                tr '\0' ' ' <"/proc/$pid/cmdline" | grep -Fq "php -S 127.0.0.1:$port"; then
+                kill "$pid" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -f -- "$pidfile" "/tmp/server-$port.log" "/tmp/cookie-$port.txt" "/tmp/setup-$port.html" "/tmp/setup-post-$port.html" "/tmp/verify-$port.txt" "/tmp/login-$port.json"
+          done
+          rm -rf -- p01-reviewed-candidate "$RUNNER_TEMP/p01-reviewed-$GITHUB_RUN_ID" /tmp/p01-maintenance-gate
+          rm -f -- /tmp/p01-sentinel-id.txt /tmp/p01-rollback-id.txt /tmp/p01-private-hits.txt /tmp/p01-atomic-selftest.json /tmp/p01-source-verify.json /tmp/p01-atomic-success.json /tmp/p01-atomic-repeat.json /tmp/p01-rollback.out /tmp/p01-rollback.err
+          test ! -e p01-reviewed-candidate && test ! -e "$RUNNER_TEMP/p01-reviewed-$GITHUB_RUN_ID" && test ! -e /tmp/p01-maintenance-gate
+          echo P01_REVIEWED_PRIVATE_CLEANUP=PASS
