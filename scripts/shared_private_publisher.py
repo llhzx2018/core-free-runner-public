@@ -43,6 +43,13 @@ PROFILES = {
     "DEV03": ("dev-wordpress", 1486357369, "D03", ("RELEASE_PROVENANCE.json", "SHA256SUMS", "vf-demo-alpha-v{v}.zip", "vf-demo-beta-v{v}.zip", "vf-demo-theme-v{v}.zip", "vf-dev03-modules-v{v}.zip", "vf-dev03-starters-v{v}.zip")),
 }
 
+# A separate identity mode is opt-in. Unlisted projects remain exact-main only.
+INTEGRATION_DIFF_ALLOWLIST = {
+    "APP01": frozenset({".github/workflows/vf-native-update.yml"}),
+}
+INTEGRATION_PROTECTED_PATHS = frozenset({"VERSION", "src/VERSION.txt"})
+INTEGRATION_PROTECTED_PREFIXES = ("docs/authority/",)
+
 
 def need(ok, reason):
     if not ok:
@@ -108,9 +115,15 @@ def validate(body):
             profile(project)
         need(len(set(q["projects"])) == len(q["projects"]), "PROBE_DUPLICATE")
         return q
-    need(set(q) == {"action", "project", "version", "source", "tree",
-         "hold", "hold_tree", "gov", "owning", "control", "assets", "proofs"}, "REQUEST_FIELDS")
-    need(q["action"] == "issue", "ACTION")
+    fields = {"action", "project", "version", "source", "tree",
+              "hold", "hold_tree", "gov", "owning", "control", "assets", "proofs"}
+    dual_fields = fields | {"integrated_source", "integrated_tree"}
+    need(set(q) in (fields, dual_fields), "REQUEST_FIELDS")
+    need(q["action"] in ("issue", "verify"), "ACTION")
+    if set(q) == dual_fields:
+        need(all(match(HEX, q[k]) for k in ("integrated_source", "integrated_tree")) and
+             (q["integrated_source"] != q["source"] or q["integrated_tree"] != q["tree"]),
+             "INTEGRATED_IDENTITY")
     profile(q["project"])
     need(match(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", q["version"]) and len(q["version"]) <= 32, "VERSION")
     need(all(match(HEX, q[k]) for k in ("source", "tree", "hold", "hold_tree", "gov", "owning", "control")) and q["source"] != q["hold"], "IDENTITY")
@@ -128,7 +141,8 @@ def validate(body):
         seen.add(name)
         total += a["bytes"]
     need(seen == names(q["project"], q["version"]) and total <= MAX_TOTAL, "COMPLETE_ASSETS")
-    need(isinstance(q["proofs"], list) and 1 <= len(q["proofs"]) <= 12, "PROOF_COUNT")
+    minimum_proofs = 1 if q["action"] == "issue" else 0
+    need(isinstance(q["proofs"], list) and minimum_proofs <= len(q["proofs"]) <= 12, "PROOF_COUNT")
     seen = set()
     for p in q["proofs"]:
         need(isinstance(p, dict) and set(p) == {"repo", "run", "job", "head", "attempt", "step"}, "PROOF_FIELDS")
@@ -211,6 +225,69 @@ def main_is(api, repo, source):
     need(get(api, repo, "/git/ref/heads/main").get("object", {}).get("sha") == source, "MAIN_DRIFT")
 
 
+def tree_inventory(api, repo, tree):
+    row = get(api, repo, "/git/trees/" + tree + "?recursive=1")
+    need(row.get("sha") == tree and row.get("truncated") is False and
+         isinstance(row.get("tree"), list), "INTEGRATION_DIFF_TRUNCATED")
+    seen, files = set(), {}
+    for entry in row["tree"]:
+        path = entry.get("path")
+        need(isinstance(path, str) and path and not path.startswith("/") and "\\" not in path and
+             all(part not in ("", ".", "..") for part in path.split("/")), "INTEGRATION_TREE_PATH")
+        need(path not in seen, "INTEGRATION_TREE_DUPLICATE")
+        seen.add(path)
+        kind, mode, digest = entry.get("type"), entry.get("mode"), entry.get("sha")
+        need(match(HEX, digest), "INTEGRATION_TREE_SHA")
+        if kind == "tree":
+            need(mode == "040000", "INTEGRATION_TREE_MODE")
+            continue
+        if kind == "blob":
+            need(mode in ("100644", "100755", "120000") and
+                 type(entry.get("size")) is int and entry["size"] >= 0, "INTEGRATION_TREE_BLOB")
+            files[path] = (kind, mode, digest, entry["size"])
+        elif kind == "commit":
+            need(mode == "160000", "INTEGRATION_TREE_SUBMODULE")
+            files[path] = (kind, mode, digest, None)
+        else:
+            raise ValueError("INTEGRATION_TREE_TYPE")
+    return files
+
+
+def main_identity(api, repo, q):
+    integrated_source = q.get("integrated_source", q["source"])
+    integrated_tree = q.get("integrated_tree", q["tree"])
+    main_is(api, repo, integrated_source)
+    commit_tree(api, repo, q["source"], q["tree"])
+    commit_tree(api, repo, integrated_source, integrated_tree)
+    if integrated_source == q["source"]:
+        need(integrated_tree == q["tree"], "INTEGRATED_TREE_MISMATCH")
+        return
+
+    allowed = INTEGRATION_DIFF_ALLOWLIST.get(q["project"], frozenset())
+    need(bool(allowed), "INTEGRATION_MODE_NOT_ADOPTED")
+    comparison = get(api, repo, "/compare/" + q["source"] + "..." + integrated_source)
+    need(comparison.get("too_large") is not True, "INTEGRATION_DIFF_TRUNCATED")
+    need(comparison.get("status") == "ahead" and comparison.get("behind_by") == 0 and
+         type(comparison.get("ahead_by")) is int and comparison["ahead_by"] >= 1 and
+         comparison.get("merge_base_commit", {}).get("sha") == q["source"],
+         "ORIGINAL_SOURCE_NOT_MERGED")
+
+    original = tree_inventory(api, repo, q["tree"])
+    integrated = tree_inventory(api, repo, integrated_tree)
+    changed = sorted(path for path in set(original) | set(integrated)
+                     if original.get(path) != integrated.get(path))
+    if any(path in INTEGRATION_PROTECTED_PATHS for path in changed):
+        raise ValueError("INTEGRATION_VERSION_DRIFT")
+    if any(path.startswith(INTEGRATION_PROTECTED_PREFIXES) for path in changed):
+        raise ValueError("INTEGRATION_AUTHORITY_DRIFT")
+    need(len(changed) == 1 and changed[0] in allowed, "INTEGRATION_DIFF_NOT_WHITELISTED")
+    path = changed[0]
+    entry = integrated.get(path)
+    need(original.get(path) is None and entry is not None and entry[0] == "blob" and
+         entry[1] == "100644" and entry[3] <= 2 * 1024 * 1024,
+         "INTEGRATION_DIFF_NOT_ADDITION")
+
+
 def tree_entry(api, repo, tree, path):
     parts = path.split("/")
     for i, part in enumerate(parts):
@@ -276,7 +353,7 @@ def registry_scope(registry, project):
 def gov_owning(api, q):
     registry_scope(gov_registry(api, q["gov"]), q["project"])
     repo = scope(api, q["project"])
-    main_is(api, repo, q["source"])
+    main_identity(api, repo, q)
     commit_tree(api, repo, q["source"], q["tree"])
     need(text_at(api, repo, q["tree"], "VERSION")[0].strip() == q["version"], "OWNING_VERSION")
     need(text_at(api, repo, q["tree"], "docs/authority/CURRENT.md")[1] == q["owning"], "OWNING_CURRENT")
@@ -440,12 +517,13 @@ def local_file(root, name):
 
 def stage(api, q, root):
     repo = gov_owning(api, q)
-    proof_refs(api, q, repo)
+    if q["proofs"]:
+        proof_refs(api, q, repo)
     absent(api, repo, "v" + q["version"])
     for name, a in assets(q).items():
         write_private(root / name, read_blob(api, repo, q["hold_tree"], a))
     main_is(api, GOV, q["gov"])
-    main_is(api, repo, q["source"])
+    main_identity(api, repo, q)
     write_private(root / "verified.json", json.dumps(q, sort_keys=True).encode())
     print("SHARED_PUBLISHER_ORIGINALS=PASS;ASSETS=" + str(len(q["assets"])))
 
@@ -461,12 +539,15 @@ def staged(q, root):
 def publish(api, q, root):
     staged(q, root)
     repo = scope(api, q["project"], write=True)
-    main_is(api, repo, q["source"])
+    main_identity(api, repo, q)
     commit_tree(api, repo, q["source"], q["tree"])
     tag = "v" + q["version"]
     absent(api, repo, tag)
     specs = assets(q)
+    integrated_source = q.get("integrated_source", q["source"])
+    integrated_tree = q.get("integrated_tree", q["tree"])
     notes = (q["project"] + " " + tag + "\n\nSource: " + q["source"] + "\nTree: " + q["tree"] +
+             "\nIntegrated Main Source: " + integrated_source + "\nIntegrated Main Tree: " + integrated_tree +
              "\nPrivate Hold: " + q["hold"] + "\n\n" +
              "\n".join(n + "  " + str(a["bytes"]) + " bytes  " + a["sha256"] for n,a in sorted(specs.items())) +
              "\n\nReviewed originals. Distribution and Production remain separate.")
@@ -489,7 +570,7 @@ def publish(api, q, root):
     release_identity(draft, tag, q["source"], True, rid)
     exact_assets(draft, specs, ids)
     tag_identity(api, repo, tag, q["source"])
-    main_is(api, repo, q["source"])
+    main_identity(api, repo, q)
     sole_draft(api, repo, tag, rid)
     final = get(api, repo, "/releases/" + str(rid), method="PATCH",
                 data={"draft": False, "make_latest": "true", "target_commitish": q["source"]})
