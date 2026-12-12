@@ -11,6 +11,8 @@ on:
       - 'scripts/p01-reviewed-upgrade-proof.py'
       - 'scripts/test_p01_maintenance_self_upgrade.py'
   workflow_dispatch:
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -21,6 +23,7 @@ concurrency:
 
 jobs:
   validate-control:
+    if: github.event_name != 'issue_comment'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -406,3 +409,90 @@ jobs:
             /tmp/p01-release-notes.md /tmp/p01-tag.json \
             /tmp/p01-release.json /tmp/p01-lane-spec.json
           echo P01_RELEASE_EPHEMERAL_PRIVATE_WORKSPACE_CLEANED=PASS
+
+  reviewed-self-upgrade:
+    # Read-only candidate admission only; the historical release job remains
+    # a separate entry and is never selected by this request.
+    if: >-
+      github.repository_id == '1334918847' &&
+      github.actor_id == '211045687' &&
+      github.triggering_actor == 'llhzx2018' &&
+      github.run_attempt == 1 &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.id == 1334918847 &&
+        github.event.pull_request.user.id == 211045687 &&
+        github.head_ref == 'fix/p01-reviewed-updater-builder') ||
+       (github.event_name == 'issue_comment' &&
+        github.ref == 'refs/heads/main' &&
+        github.event.issue.number == 5009 &&
+        github.event.comment.user.id == 211045687 &&
+        github.event.comment.author_association == 'OWNER' &&
+        startsWith(github.event.comment.body, 'VF-P01-SELF-UPGRADE-V1 ')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Admit exact reviewed input
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof admit
+      - name: Read exact issued FULL and UPDATE via registered read-only capability
+        id: originals
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof read-inputs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: candidate
+        with:
+          repository: llhzx2018/app-start
+          ref: ${{ steps.admit.outputs.source }}
+          token: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+          path: p01-reviewed-candidate
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: false
+          submodules: false
+      - name: Prepare existing PHP runtime for isolated acceptance
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq php-cli php-sqlite3 php-curl php-mbstring php-zip php-gd unzip jq >/dev/null
+          php -m | grep -Fx pdo_sqlite
+          php -m | grep -Fx curl
+      - name: Real historical FULL, exact reviewed updater build and transaction recovery
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof prove
+      - name: Exact owning client real remote verification, no fallback
+        if: always() && steps.candidate.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.VF_PRIVATE_READ_TOKEN }}
+        run: python3 -B -m scripts.p01-reviewed-upgrade-proof remote
+      - name: Erase transient private source, originals, fixtures and synthetic install
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          for port in 18511 18512 18513; do
+            pidfile="/tmp/server-$port.pid"
+            if [ -f "$pidfile" ]; then
+              pid="$(cat "$pidfile")"
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/cmdline" ] &&
+                tr '\0' ' ' <"/proc/$pid/cmdline" | grep -Fq "php -S 127.0.0.1:$port"; then
+                kill "$pid" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -f -- "$pidfile" "/tmp/server-$port.log" "/tmp/cookie-$port.txt" "/tmp/setup-$port.html" "/tmp/setup-post-$port.html" "/tmp/verify-$port.txt" "/tmp/login-$port.json"
+          done
+          rm -rf -- p01-reviewed-candidate "$RUNNER_TEMP/p01-reviewed-$GITHUB_RUN_ID" /tmp/p01-maintenance-gate
+          rm -f -- /tmp/p01-sentinel-id.txt /tmp/p01-rollback-id.txt /tmp/p01-private-hits.txt /tmp/p01-atomic-selftest.json /tmp/p01-source-verify.json /tmp/p01-atomic-success.json /tmp/p01-atomic-repeat.json /tmp/p01-rollback.out /tmp/p01-rollback.err
+          test ! -e p01-reviewed-candidate && test ! -e "$RUNNER_TEMP/p01-reviewed-$GITHUB_RUN_ID" && test ! -e /tmp/p01-maintenance-gate
+          echo P01_REVIEWED_PRIVATE_CLEANUP=PASS

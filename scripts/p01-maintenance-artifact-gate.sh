@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Existing real FULL/Atomic gate; preserve historical assertions.
 set -Eeuo pipefail
+if [ "$MODE" = 'reviewed-updater-self-upgrade' ]; then trap 'echo P01_GATE_FAIL_LINE=$LINENO' ERR; fi
 FULL="$ART/VF-Start-V${VERSION}-FULL.zip"
 UPDATE="$ART/VF_Start_V${VERSION}_UPDATE.zip"
 WORK="/tmp/p01-maintenance-gate"
