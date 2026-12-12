@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -107,6 +108,46 @@ class BuilderSafety(unittest.TestCase):
             args=SimpleNamespace(**{k:q[k] for k in ("version","source_version","target_sha","target_tree")},inspect_only=False)
             m.reviewed_source(args,q,src,m.collect(src));(src/"app/rogue.php").write_bytes(b"untracked")
             with self.assertRaises(SystemExit):m.reviewed_source(args,q,src,m.collect(src))
+
+
+    def test_ciphertext_handoff_preserves_originals_and_denies_mutation(self):
+        import base64,hashlib,tarfile
+        sys.path.insert(0,str(P.resolve().parents[1]))
+        from scripts import shared_private_publisher
+        helper_spec=importlib.util.spec_from_file_location("p01_proof",P.with_name("p01-reviewed-upgrade-proof.py"))
+        helper=importlib.util.module_from_spec(helper_spec);helper_spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            key=root/"test.key";cert=root/"test.pem"
+            subprocess.run(["openssl","req","-x509","-newkey","rsa:3072","-nodes","-keyout",str(key),
+                            "-out",str(cert),"-days","2","-subj","/CN=synthetic fixture"],check=True,capture_output=True)
+            der=subprocess.check_output(["openssl","x509","-in",str(cert),"-outform","DER"])
+            helper.write_recipient(base64.b64encode(der).decode(),root)
+            built=root/"built";built.mkdir()
+            receipt={"version":"1.2.4"}
+            for kind,name,raw in (("full","VF-Start-V1.2.4-FULL.zip",b"fixture-full"),
+                                  ("update","VF_Start_V1.2.4_UPDATE.zip",b"fixture-atomic")):
+                (built/name).write_bytes(raw)
+                receipt.update({kind+"_name":name,kind+"_bytes":len(raw),kind+"_sha256":hashlib.sha256(raw).hexdigest()})
+            (built/"P01_MAINTENANCE_ARTIFACT_RECEIPT.json").write_text(json.dumps(receipt))
+            proof={"receipt":receipt,"run":"synthetic"}
+            extra=built/"unexpected";extra.write_bytes(b"no")
+            with self.assertRaisesRegex(ValueError,"HANDOFF_ORIGINAL_INVENTORY"):
+                helper.encrypt_originals(root,"1.2.4",receipt,proof)
+            extra.unlink()
+            full=built/receipt["full_name"];full.write_bytes(b"corrupted")
+            with self.assertRaisesRegex(ValueError,"HANDOFF_TESTED_BYTES"):
+                helper.encrypt_originals(root,"1.2.4",receipt,proof)
+            full.write_bytes(b"fixture-full")
+            helper.encrypt_originals(root,"1.2.4",receipt,proof)
+            self.assertFalse((root/"originals.tar").exists())
+            plain=subprocess.check_output(["openssl","cms","-decrypt","-binary","-inform","DER",
+                         "-in",str(root/"originals.tar.cms"),"-recip",str(cert),"-inkey",str(key)])
+            with tarfile.open(fileobj=io.BytesIO(plain),mode="r:") as z:
+                self.assertEqual(set(z.getnames()),{receipt["full_name"],receipt["update_name"],
+                                 "P01_MAINTENANCE_ARTIFACT_RECEIPT.json","P01_ACTUAL_MACHINE_PROOF.json"})
+                self.assertEqual(z.extractfile(receipt["full_name"]).read(),b"fixture-full")
+                self.assertEqual(z.extractfile(receipt["update_name"]).read(),b"fixture-atomic")
 
 
 if __name__=="__main__":unittest.main()

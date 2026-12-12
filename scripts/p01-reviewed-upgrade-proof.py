@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Existing P01 workflow's read-only candidate lane. No release/write operation."""
+import base64
 import datetime as dt
+import hashlib
+import tarfile
 import importlib.util
 import json
 import os
@@ -69,7 +72,8 @@ def admit():
     shared.fresh(c)
     need(c["body"].startswith(PREFIX) and len(c["body"])<=20000,"REQUEST")
     request=shared.load(c["body"][len(PREFIX):])
-    need(isinstance(request,dict) and set(request)=={"control","gov","owning","candidate_pr","remote","review"} and
+    need(isinstance(request,dict) and set(request) in ({"control","gov","owning","candidate_pr","remote","review"},
+                                 {"control","gov","owning","candidate_pr","remote","review","recipient_der"}) and
          request["control"]==os.environ.get("GITHUB_SHA")==os.environ.get("GITHUB_WORKFLOW_SHA") and
          all(isinstance(request[k],str) and re.fullmatch(HEX,request[k]) for k in ("control","gov","owning")),
          "EXACT_CONTROL_REQUEST")
@@ -94,6 +98,10 @@ def admit():
     root.mkdir(mode=0o700,exist_ok=False)
     shared.write_private(root/"review.json",json.dumps(request["review"]).encode())
     q=build.reviewed_inputs(root/"review.json")
+    if q["version"] != q["source_version"]:
+        write_recipient(request.get("recipient_der"),root)
+    else:
+        need("recipient_der" not in request,"INSPECT_ONLY_NO_HANDOFF")
     shared.write_private(root/"request.json",json.dumps(request).encode())
     with open(os.environ["GITHUB_OUTPUT"],"a") as f:
         f.write("source="+q["target_sha"]+"\nremote="+request["remote"]+"\n")
@@ -205,7 +213,91 @@ def prove():
     print("P01_SELF_UPGRADE_TRANSACTION_PROOF=PASS;FIXTURE=NO")
     for name in ("full","update"):
         print("P01_TEST_ARTIFACT=PASS;KIND="+name.upper()+";BYTES="+str(receipt[name+"_bytes"])+";SHA256="+receipt[name+"_sha256"])
-    print("P01_TEST_ARTIFACTS_EPHEMERAL=YES;FORMAL_RELEASE_ELIGIBLE=NO")
+    # Preserve the original tested files, never rebuild or mutate a ZIP.
+    shared.write_private(root/"passed.json",json.dumps({
+        "request":req,"receipt":receipt,"markers":sorted(markers),
+        "run":os.environ["GITHUB_RUN_ID"],"control":req["control"]},sort_keys=True).encode())
+    with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+        f.write("handoff=yes\n")
+    print("P01_TEST_ARTIFACTS_READY_FOR_ENCRYPTED_HANDOFF=PASS;FORMAL_RELEASE_ELIGIBLE=NO")
+
+
+def write_recipient(encoded, root):
+    # This is a public certificate, not a secret or a new repository credential.
+    need(isinstance(encoded,str) and 500<=len(encoded)<=4096 and
+         re.fullmatch(r"[A-Za-z0-9+/]+={0,2}",encoded),"HANDOFF_RECIPIENT_FORMAT")
+    der=base64.b64decode(encoded,validate=True)
+    need(base64.b64encode(der).decode()==encoded,"HANDOFF_RECIPIENT_ENCODING")
+    cert=root/"recipient.der"
+    shared.write_private(cert,der)
+    # Parse bounded X.509 only, require a live RSA public certificate.
+    pem=command(["openssl","x509","-inform","DER","-in",str(cert),"-outform","PEM"])
+    need(pem.startswith(b"-----BEGIN CERTIFICATE-----\n") and
+         pem.count(b"-----BEGIN CERTIFICATE-----")==1,"HANDOFF_RECIPIENT_CERT")
+    # Canonical DER prevents a trailing second object or hidden key material.
+    shared.write_private(root/"recipient.pem",pem)
+    need(command(["openssl","x509","-in",str(root/"recipient.pem"),"-outform","DER"])==der,
+         "HANDOFF_RECIPIENT_CANONICAL")
+    command(["openssl","x509","-in",str(root/"recipient.pem"),"-checkend","3600","-noout"])
+    pub=command(["openssl","x509","-in",str(root/"recipient.pem"),"-pubkey","-noout"])
+    shared.write_private(root/"recipient.pub",pub)
+    detail=command(["openssl","pkey","-pubin","-in",str(root/"recipient.pub"),"-text","-noout"])
+    need(re.search(rb"Public-Key: \((3072|4096) bit\)",detail) is not None and
+         b"Modulus:" in detail and b"Exponent:" in detail,"HANDOFF_RECIPIENT_RSA")
+    print("P01_HANDOFF_RECIPIENT_SHA256="+hashlib.sha256(der).hexdigest(),flush=True)
+
+
+def encrypt_originals(root, version, receipt, proof):
+    built=root/"built"
+    expected={"VF-Start-V"+version+"-FULL.zip","VF_Start_V"+version+"_UPDATE.zip",
+              "P01_MAINTENANCE_ARTIFACT_RECEIPT.json"}
+    need(built.is_dir() and not built.is_symlink() and
+         {p.name for p in built.iterdir()}==expected,"HANDOFF_ORIGINAL_INVENTORY")
+    need(receipt["full_name"]=="VF-Start-V"+version+"-FULL.zip" and
+         receipt["update_name"]=="VF_Start_V"+version+"_UPDATE.zip","HANDOFF_ORIGINAL_NAMES")
+    for kind in ("full","update"):
+        p=built/receipt[kind+"_name"]
+        raw=shared.local_file(built,p.name)
+        need(len(raw)==receipt[kind+"_bytes"] and
+             hashlib.sha256(raw).hexdigest()==receipt[kind+"_sha256"],"HANDOFF_TESTED_BYTES")
+    tar=root/"originals.tar"
+    ciphertext=root/"originals.tar.cms"
+    need(not tar.exists() and not ciphertext.exists(),"HANDOFF_ALREADY_EXISTS")
+    with tarfile.open(tar,"x",format=tarfile.PAX_FORMAT) as archive:
+        for name in sorted(expected):
+            raw=shared.local_file(built,name)
+            info=tarfile.TarInfo(name);info.size=len(raw);info.mode=0o600
+            archive.addfile(info,__import__("io").BytesIO(raw))
+        data=json.dumps(proof,sort_keys=True).encode()
+        info=tarfile.TarInfo("P01_ACTUAL_MACHINE_PROOF.json");info.size=len(data);info.mode=0o600
+        archive.addfile(info,__import__("io").BytesIO(data))
+    command(["openssl","cms","-encrypt","-binary","-aes-256-cbc","-in",str(tar),
+             "-out",str(ciphertext),"-outform","DER",str(root/"recipient.pem")],timeout=120)
+    raw=shared.local_file(root,ciphertext.name)
+    need(len(raw)>1024,"HANDOFF_CIPHERTEXT")
+    print("P01_HANDOFF_PLAINTEXT_TAR_SHA256="+hashlib.sha256(tar.read_bytes()).hexdigest(),flush=True)
+    print("P01_HANDOFF_CIPHERTEXT_SHA256="+hashlib.sha256(raw).hexdigest(),flush=True)
+    tar.unlink()
+    print("P01_CIPHERTEXT_ONLY_HANDOFF=PASS",flush=True)
+
+
+def retain():
+    root=stage()
+    q=inspected()
+    req=shared.load((root/"request.json").read_bytes())
+    proof=shared.load((root/"passed.json").read_bytes())
+    receipt=shared.load((root/"built/P01_MAINTENANCE_ARTIFACT_RECEIPT.json").read_bytes())
+    need(proof["request"]==req and proof["receipt"]==receipt and
+         proof["run"]==os.environ["GITHUB_RUN_ID"] and proof["control"]==req["control"] and
+         receipt["version"]==q["version"] and receipt["target_sha"]==q["target_sha"] and
+         receipt["target_tree"]==q["target_tree"] and q["version"]!=q["source_version"] and
+         receipt["release_authorized"] is False,"HANDOFF_EXACT_PROOF")
+    need(hashlib.sha256((root/"recipient.der").read_bytes()).digest()==
+         hashlib.sha256(base64.b64decode(req["recipient_der"],validate=True)).digest(),
+         "HANDOFF_RECIPIENT_DRIFT")
+    need(command(["openssl","x509","-in",str(root/"recipient.pem"),"-outform","DER"])==
+         (root/"recipient.der").read_bytes(),"HANDOFF_RECIPIENT_PEM_DRIFT")
+    encrypt_originals(root,q["version"],receipt,proof)
 
 
 def remote():
@@ -257,7 +349,7 @@ exit(1);
 if __name__=="__main__":
     os.umask(0o077)
     try:
-        {"admit":admit,"read-inputs":read_inputs,"inspect":inspect,"prove":prove,"remote":remote}[sys.argv[1]]()
+        {"admit":admit,"read-inputs":read_inputs,"inspect":inspect,"prove":prove,"retain":retain,"remote":remote}[sys.argv[1]]()
     except (Exception,SystemExit) as exc:
         code=str(exc)
         print("P01_REVIEWED_STOP="+(code if re.fullmatch(r"[A-Z0-9_]{1,100}",code) else "CONTROL_FAILURE"))
