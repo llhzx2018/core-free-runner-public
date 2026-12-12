@@ -65,6 +65,20 @@ class RequestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(q)
 
+    def test_verify_only_is_read_only_and_needs_no_product_proof(self):
+        q = req()
+        q["action"] = "verify"
+        q["proofs"] = []
+        self.assertEqual(parse(q), q)
+        q = req()
+        q["proofs"] = []
+        with self.assertRaisesRegex(ValueError, "PROOF_COUNT"):
+            parse(q)
+        q = req()
+        q["integrated_source"] = "2"*40
+        with self.assertRaisesRegex(ValueError, "REQUEST_FIELDS"):
+            parse(q)
+
     def test_probe_is_distinct_and_read_only(self):
         q=dict(action="probe",projects=["APP07","APP101","DEV02"],gov=H,control=H)
         self.assertEqual(parse(q),q)
@@ -148,6 +162,130 @@ class BlobTests(unittest.TestCase):
                 p.read_blob(api,"llhzx2018/app-wp-theme",q["hold_tree"],a)
 
 
+class IntegrationAPI:
+    def __init__(self, q):
+        self.q = q
+        self.main = q.get("integrated_source", q["source"])
+        self.status = "ahead"
+        self.merge_base = q["source"]
+        self.ahead_by = 1
+        self.behind_by = 0
+        self.truncated = False
+        self.before = [
+            dict(path="VERSION", sha="4"*40, type="blob", mode="100644", size=7),
+            dict(path="src/VERSION.txt", sha="5"*40, type="blob", mode="100644", size=7),
+            dict(path="docs/authority/CURRENT.md", sha="6"*40, type="blob", mode="100644", size=20),
+            dict(path="src/app.php", sha="7"*40, type="blob", mode="100644", size=100),
+        ]
+        self.after = self.before + [dict(path=".github/workflows/vf-native-update.yml",
+            sha="8"*40, type="blob", mode="100644", size=100)]
+
+    def call(self, path, **kw):
+        if path.endswith("/git/ref/heads/main"):
+            return dict(object=dict(sha=self.main))
+        if "/git/commits/" in path:
+            commit = path.rsplit("/", 1)[1]
+            if commit == self.q["source"]:
+                return dict(sha=commit, tree=dict(sha=self.q["tree"]))
+            if commit == self.q.get("integrated_source", self.q["source"]):
+                return dict(sha=commit, tree=dict(sha=self.q.get("integrated_tree", self.q["tree"])))
+            raise AssertionError(commit)
+        if "/compare/" in path:
+            return dict(status=self.status, ahead_by=self.ahead_by, behind_by=self.behind_by,
+                        merge_base_commit=dict(sha=self.merge_base), too_large=False)
+        if "/git/trees/" in path:
+            tree = path.split("/git/trees/", 1)[1].split("?", 1)[0]
+            if tree == self.q["tree"]:
+                return dict(sha=tree, truncated=self.truncated, tree=self.before)
+            if tree == self.q.get("integrated_tree", self.q["tree"]):
+                return dict(sha=tree, truncated=self.truncated, tree=self.after)
+            raise AssertionError(tree)
+        raise AssertionError(path)
+
+
+class IntegratedIdentityTests(unittest.TestCase):
+    def dual(self):
+        q = req("APP01")
+        q["integrated_source"] = "2"*40
+        q["integrated_tree"] = "3"*40
+        return q
+
+    def test_exact_main_default_remains_unchanged(self):
+        q = req("APP01")
+        api = IntegrationAPI(q)
+        p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_approved_merged_original_source_accepts_only_workflow_addition(self):
+        q = self.dual()
+        api = IntegrationAPI(q)
+        p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_unmerged_and_diverged_sources_are_rejected(self):
+        q = self.dual()
+        api = IntegrationAPI(q)
+        api.status = "diverged"
+        with self.assertRaisesRegex(ValueError, "ORIGINAL_SOURCE_NOT_MERGED"):
+            p.main_identity(api, p.profile("APP01")[0], q)
+        api.status = "ahead"
+        api.merge_base = "9"*40
+        with self.assertRaisesRegex(ValueError, "ORIGINAL_SOURCE_NOT_MERGED"):
+            p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_product_source_diff_is_rejected(self):
+        q = self.dual()
+        api = IntegrationAPI(q)
+        api.after = [dict(x) for x in api.after]
+        row = next(x for x in api.after if x["path"] == "src/app.php")
+        row["sha"] = "9"*40
+        with self.assertRaisesRegex(ValueError, "INTEGRATION_DIFF_NOT_WHITELISTED"):
+            p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_version_and_authority_drift_are_rejected(self):
+        q = self.dual()
+        for path, reason in (("VERSION", "INTEGRATION_VERSION_DRIFT"),
+                             ("docs/authority/CURRENT.md", "INTEGRATION_AUTHORITY_DRIFT")):
+            api = IntegrationAPI(q)
+            api.after = [dict(x) for x in api.after]
+            next(x for x in api.after if x["path"] == path)["sha"] = "9"*40
+            with self.assertRaisesRegex(ValueError, reason):
+                p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_diff_truncation_and_main_drift_fail_closed(self):
+        q = self.dual()
+        api = IntegrationAPI(q)
+        api.truncated = True
+        with self.assertRaisesRegex(ValueError, "INTEGRATION_DIFF_TRUNCATED"):
+            p.main_identity(api, p.profile("APP01")[0], q)
+        api = IntegrationAPI(q)
+        api.main = "9"*40
+        with self.assertRaisesRegex(ValueError, "MAIN_DRIFT"):
+            p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_unlisted_extra_diff_is_rejected(self):
+        q = self.dual()
+        api = IntegrationAPI(q)
+        api.after.append(dict(path="tests/new_test.py", sha="9"*40, type="blob",
+                              mode="100644", size=10))
+        with self.assertRaisesRegex(ValueError, "INTEGRATION_DIFF_NOT_WHITELISTED"):
+            p.main_identity(api, p.profile("APP01")[0], q)
+
+    def test_original_package_blob_tampering_is_rejected(self):
+        q = req("APP01")
+        asset = q["assets"][0]
+        class TamperedBlob:
+            def call(self, path, **kw):
+                if path.endswith("/git/trees/" + q["hold_tree"]):
+                    return dict(sha=q["hold_tree"], truncated=False, tree=[
+                        dict(path="private-hold", sha="2"*40, type="tree", mode="040000")])
+                if path.endswith("/git/trees/" + "2"*40):
+                    return dict(sha="2"*40, truncated=False, tree=[dict(
+                        path=p.file_name(asset), sha=asset["blob"], type="blob", mode="100644", size=asset["bytes"])])
+                return dict(sha=asset["blob"], size=asset["bytes"], encoding="base64",
+                            content=p.base64.b64encode(b"X"*asset["bytes"]).decode())
+        with self.assertRaisesRegex(ValueError, "GIT_BLOB_BYTES"):
+            p.read_blob(TamperedBlob(), p.profile("APP01")[0], q["hold_tree"], asset)
+
+
 class Fake:
     def __init__(self,q):
         self.q=q
@@ -168,9 +306,29 @@ class Fake:
             return dict(id=p.profile(self.q["project"])[1],full_name=repo,private=True,
                         default_branch="main",permissions={"push":True})
         if part=="/git/ref/heads/main":
-            return dict(object=dict(sha=self.q["source"]))
+            return dict(object=dict(sha=self.q.get("integrated_source", self.q["source"])))
         if part.startswith("/git/commits/"):
-            return dict(sha=self.q["source"],tree=dict(sha=self.q["tree"]))
+            commit = part.rsplit("/", 1)[1]
+            if commit == self.q["source"]:
+                return dict(sha=commit,tree=dict(sha=self.q["tree"]))
+            if commit == self.q.get("integrated_source", self.q["source"]):
+                return dict(sha=commit,tree=dict(sha=self.q.get("integrated_tree", self.q["tree"])))
+            raise AssertionError(commit)
+        if part.startswith("/compare/"):
+            return dict(status="ahead", ahead_by=1, behind_by=0,
+                        merge_base_commit=dict(sha=self.q["source"]), too_large=False)
+        if "/git/trees/" in part and "?recursive=1" in part:
+            tree = part.split("/git/trees/", 1)[1].split("?", 1)[0]
+            before = [
+                dict(path="VERSION", sha="4"*40, type="blob", mode="100644", size=7),
+                dict(path="src/VERSION.txt", sha="5"*40, type="blob", mode="100644", size=7),
+                dict(path="docs/authority/CURRENT.md", sha="6"*40, type="blob", mode="100644", size=20),
+                dict(path="src/app.php", sha="7"*40, type="blob", mode="100644", size=100),
+            ]
+            after = before + [dict(path=".github/workflows/vf-native-update.yml",
+                sha="8"*40, type="blob", mode="100644", size=100)]
+            entries = before if tree == self.q["tree"] else after
+            return dict(sha=tree, truncated=False, tree=entries)
         if part.startswith("/git/ref/tags/"):
             return self.tag
         if part=="/git/refs" and method=="POST":
@@ -180,7 +338,7 @@ class Fake:
             return [copy.deepcopy(self.rel)] if self.rel else []
         if part=="/releases" and method=="POST":
             self.rel=dict(id=42,tag_name=data["tag_name"],target_commitish=data["target_commitish"],
-                          draft=True,prerelease=False,assets=[])
+                          body=data.get("body",""),draft=True,prerelease=False,assets=[])
             return copy.deepcopy(self.rel)
         if part=="/releases/42" and method=="PATCH":
             self.rel["draft"]=False
@@ -222,6 +380,20 @@ class PublishTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"TAG_RELEASE_EXISTS"):
                     p.publish(api,q,root)
                 self.assertEqual(len(api.mutations),n)
+
+    def test_dual_identity_publishes_original_source_not_integrated_main(self):
+        q = req("APP01")
+        q["integrated_source"] = "2"*40
+        q["integrated_tree"] = "3"*40
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.setup_stage(root, q)
+            api = Fake(q)
+            p.publish(api, q, root)
+            self.assertEqual(api.tag["object"]["sha"], q["source"])
+            self.assertEqual(api.rel["target_commitish"], q["source"])
+            self.assertIn("Integrated Main Source: " + q["integrated_source"], api.rel["body"])
+            self.assertIn("Integrated Main Tree: " + q["integrated_tree"], api.rel["body"])
 
     def test_failed_upload_never_publishes_or_retries(self):
         q=req()

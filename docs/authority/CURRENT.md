@@ -65,35 +65,46 @@ The existing shared public-safe test entry also admits GOV01/gov-doc only for th
 
 ## Shared retained-original Private software Publisher
 
-The reviewed protected main admits one reusable exact Owner GO comment on
-the merged common Publisher control PR. Ordinary versions change only the
-approved request data: project, version, exact main Source/Tree, live GOV and
-owning Current, immutable Private Hold/Tree, complete approved asset paths,
-Git blobs/bytes/SHA256 and applicable actual evidence Run/Job references.
-The profile allowlist is a permission/asset boundary, not a second project
-registry; identity is independently checked against GOV's current registry.
-Existing owning acceptance, independent exact Formal Release GO and applicable
-historical exceptions remain authoritative. Only admitted private software
-and versioned engineering-asset profiles are eligible; sealed/retired
-projects, public CLI distribution and Pages are not implicitly admitted.
-New ordinary versions need no new workflow, token, control branch or
-Publisher script. Different legitimate asset shapes require normal reviewed
-profile maintenance, not an automatic change to an existing product contract.
+The reviewed protected main admits one reusable exact Owner request comment on
+the merged common Publisher control PR. Ordinary requests bind project,
+version, original tested Source/Tree, live GOV and owning Current, immutable
+Private Hold/Tree, complete approved asset paths, Git blobs/bytes/SHA256 and
+applicable actual evidence Run/Job references. The profile allowlist is a
+permission/asset boundary, not a second project registry; identity is checked
+against GOV's current registry. Existing owning acceptance and independent
+Formal Release GO remain authoritative. No sealed/retired project, public CLI
+or Pages admission is implied. No new workflow, token, control branch or
+Publisher script is created for ordinary versions.
+
+Identity is exact-main by default: original Source/Tree must equal current
+main HEAD/Tree. The separately approved integrated-original mode binds
+Original Source/Tree and Integrated Main Source/Tree independently. Original
+Source must be a real ancestor of Integrated Main; the complete recursive Git
+tree inventory must be non-truncated; every changed path must match the
+project's reviewed non-product-file allowlist as an addition only. APP01's
+initial allowlist contains only .github/workflows/vf-native-update.yml.
+VERSION, product source, owning Authority, deletions, renames, mode changes,
+unknown paths, diverged/unmerged history, incomplete inventory and main drift
+fail closed. Tag, embedded Manifest, Release source identity and original
+FULL/UPDATE bytes always remain bound to Original Source/Tree, while the
+Integrated Main identity is retained as audit metadata. Exact-main remains
+the default for every project and every request without both integrated fields.
 
 The native main entry verifies the real fresh unedited Owner comment,
-protected main and successful main security job, exact scope, actual
-successful nonempty proof jobs, original bytes and complete asset inventory.
-The existing independent product acceptance determines proof applicability;
-the common transport verifies evidence identity, not product behavior.
-Only issuance receives the existing release-write credential, apart from an
-optional authenticated strictly GET-only scope probe. No product code runs;
-only approved original files are staged ephemerally, never in public Git or
-Artifact. Create a new draft, exact tag and approved assets, publish once,
-then independently re-download all official bytes with the existing read
+protected main and successful main security job, exact scope, original bytes
+and complete asset inventory. The optional verify action uses only existing
+Private Read, stages and checks the exact originals and identities, and always
+cleans its private workspace; it does not receive release-write capability,
+create a tag/draft/release, or perform channel/Production operations. Issuance
+still requires successful nonempty proof jobs and uses the existing
+release-write credential only at the issuance step. The existing independent
+product acceptance determines proof applicability; common transport verifies
+evidence identity, not product behavior. No product code runs; only approved
+original files are staged ephemerally, never in public Git or Artifact.
+Issuance creates a new draft, exact tag and approved assets, publishes once,
+then independently re-downloads all official bytes with existing read
 credential. Existing tag/release/draft, unknown output, scope or permission
 denial, source drift or byte mismatch stop without retry, replacement or
 automatic rollback. Partial draft/tag is an explicit recovery case, not
 permission to replay. No channel, Production, migration, build or automatic
-product release. Normal exact candidate review and actual representative
-read-only proof are required before adoption. Historical workflows and assets
-are retained.
+product release. Historical workflows and assets are retained.
